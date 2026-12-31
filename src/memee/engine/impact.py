@@ -77,6 +77,11 @@ def record_impact(
     memory = session.get(Memory, memory_id)
     conf = memory.confidence_score if memory else 0
 
+    # These are *saved* quantities — a negative value is nonsense and would drag
+    # the aggregate ROI below zero. Clamp at the door.
+    time_saved_minutes = max(0.0, float(time_saved_minutes or 0))
+    iterations_saved = max(0, int(iterations_saved or 0))
+
     event = ImpactEvent(
         memory_id=memory_id,
         project_id=project_id,

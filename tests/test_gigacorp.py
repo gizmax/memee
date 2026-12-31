@@ -49,6 +49,7 @@ from memee.storage.models import (
     AntiPattern, MaturityLevel, Memory,
     MemoryConnection, MemoryType, MemoryValidation, Project, ProjectMemory,
 )
+from tests.perf_budget import assert_within_budget  # noqa: E402
 
 random.seed(2026)
 
@@ -484,7 +485,7 @@ class TestGigaCorp:
         # 18-month × 100-agent simulation is inherently expensive; this budget
         # is a sanity ceiling, not a perf SLO. Bumped generously in 1.0.5 to
         # absorb the extra atomic-savepoint / cascade / FK overhead.
-        assert elapsed < 900, f"Must complete in <15min, took {elapsed:.0f}s"
+        assert_within_budget(elapsed, 900, "GigaCorp simulation")
         assert total_mem > 20
         assert M["incidents_avoided"] > 0
         # Avoidance rate sanity check: can't avoid more than you saw

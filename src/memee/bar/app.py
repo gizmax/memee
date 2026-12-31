@@ -23,6 +23,7 @@ files on every read, which would fire the file watcher continuously.
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import subprocess
@@ -158,6 +159,418 @@ def render_menu_strings(state: dict[str, Any]) -> dict[str, str]:
     }
 
 
+# ── Connector surface (v2.4.19) ─────────────────────────────────────
+
+
+def connector_status_line(status: dict[str, Any]) -> str:
+    """One menu label for the remote connector, from a status dict.
+
+    Pure — takes the dict :func:`memee.connector.connector_status` returns
+    so it's trivially testable. A live connector shows its paste URL; an
+    off / unsupported one says so plainly. Never raises.
+    """
+    if not status or not status.get("supported", True):
+        return "Connector: — (macOS only)"
+    if not status.get("installed"):
+        return "Connector: ○ off"
+    url = status.get("url") or ""
+    live = status.get("loaded") and status.get("funnel")
+    dot = "●" if live else "◐"
+    state = "live" if live else "starting"
+    return f"Connector: {dot} {state}" + (f" · {url}" if url else "")
+
+
+def _read_connector_status() -> dict[str, Any]:
+    """Fetch connector status, fenced so the menubar never crashes on it."""
+    try:
+        from memee.connector import connector_status
+        return connector_status()
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar.connector_status: %s", e)
+        return {}
+
+
+def _copy_to_clipboard(text: str) -> bool:
+    """Put ``text`` on the clipboard (``pbcopy`` on macOS). Returns success."""
+    if not text:
+        return False
+    try:
+        if sys.platform == "darwin":
+            proc = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
+            proc.communicate(text.encode("utf-8"))
+            return proc.returncode == 0
+        if sys.platform.startswith("linux"):
+            proc = subprocess.Popen(
+                ["xclip", "-selection", "clipboard"], stdin=subprocess.PIPE
+            )
+            proc.communicate(text.encode("utf-8"))
+            return proc.returncode == 0
+    except OSError as e:
+        logger.debug("bar.clipboard: %s", e)
+    return False
+
+
+def _notify(title: str, message: str) -> None:
+    """Best-effort macOS notification. No-op if rumps/Notification Center
+    isn't available (a plain interpreter without a bundle can't post one)."""
+    try:
+        import rumps
+
+        rumps.notification("Memee", title, message)
+    except Exception:  # pragma: no cover - GUI dependent
+        logger.debug("bar.notify: %s / %s", title, message)
+
+
+def render_qr_text(url: str) -> str:
+    """An ASCII QR code for ``url`` — or a graceful text fallback.
+
+    Uses the pure-python ``qrcode`` package when it's installed (it's in
+    the ``[bar]`` extra). When it isn't, degrades to just the URL, so
+    "Show QR" always shows *something* usable rather than erroring.
+    """
+    if not url:
+        return ""
+    try:
+        import qrcode  # type: ignore
+
+        qr = qrcode.QRCode(border=1)
+        qr.add_data(url)
+        qr.make(fit=True)
+        buf = io.StringIO()
+        qr.print_ascii(out=buf, invert=True)
+        return f"{buf.getvalue()}\n{url}"
+    except Exception:
+        # qrcode not installed, or a render error — the URL is the payload
+        # that matters; a phone can still be pointed at it by hand.
+        return (
+            f"{url}\n\n(Install the QR extra for a scannable code: "
+            "pipx install --force 'memee[bar]')"
+        )
+
+
+def bar_status_lines() -> list[str]:
+    """Plain-text status for ``memee bar status`` — no GUI required.
+
+    Combines the same strings the popover shows (:func:`render_menu_strings`)
+    with a live connector line, so a user can check the bar's state from a
+    terminal even on a headless box. This is the logic behind the
+    ``memee bar status`` CLI command.
+    """
+    try:
+        strings = render_menu_strings(read_state())
+    except Exception:
+        strings = {}
+    lines = [
+        "Memee menubar status",
+        f"  {strings.get('status', '● standby')}",
+        f"  {strings.get('totals', 'memee.db empty')}",
+        f"  {strings.get('last_brief', 'Last brief: —')}",
+        f"  {strings.get('last_learn', 'Last learn: —')}",
+        f"  {connector_status_line(_read_connector_status())}",
+    ]
+    # Edition + realm + sharing (F3) — read once, on demand, fenced so a
+    # missing DB never breaks the terminal status. Mirrors the GUI hub.
+    lines.extend(_hub_status_lines())
+    impact = strings.get("impact")
+    if impact:
+        lines.append(f"  {impact}")
+    return lines
+
+
+# ── Memory hub surface (F3) ─────────────────────────────────────────
+#
+# The desktop memory hub extends the "watching" popover into the one GUI a
+# non-technical user ever sees. Every datum below is read *on demand* through
+# the engine API (never a polling loop over SQLite — that would retrigger the
+# state-file watcher, since the DB lives in the same ~/.memee dir). All logic
+# lives in pure helpers that take a ``session``; the rumps menu is a thin shell
+# over them (built in ``_build_app`` where rumps is importable, so untested by
+# the headless suite — exactly like the connector surface).
+
+
+def _hub_session():
+    """Open a short-lived DB session for an on-demand hub read. None on failure.
+
+    Callers MUST ``close()`` it. Fenced so the menubar never crashes when the
+    DB is absent / mid-migration. Not called from the 60 s timer — only at
+    startup and after a user action, honouring "read on demand, not in a loop".
+    """
+    try:
+        from memee.storage.brains import ensure_brain
+        from memee.storage.database import get_session, init_db
+
+        session = get_session(init_db())
+        try:
+            ensure_brain(session, os.environ.get("MEMEE_BRAIN", "default"))
+        except Exception:  # pragma: no cover - defensive
+            pass
+        return session
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar.hub_session: %s", e)
+        return None
+
+
+def _edition_and_personal(session) -> tuple[str, bool]:
+    """(edition, personal_realm_allowed) for the active brain. Never raises.
+
+    Personal is allowed by default in the personal edition; in Pro it is OFF
+    org-wide unless the brain policy *explicitly* re-lists ``personal`` in
+    ``allowed_realms`` (an admin opt-in that stays private to the employee).
+    """
+    from memee.engine.realm_filter import REALM_PERSONAL
+
+    edition = "personal"
+    personal_allowed = True
+    try:
+        from memee.edition import PRO, current_edition
+        from memee.storage.models import Brain, current_brain_id
+
+        edition = current_edition(session)
+        stored = {}
+        try:
+            brain = session.get(Brain, current_brain_id())
+            stored = dict(getattr(brain, "policy", None) or {})
+        except Exception:  # pragma: no cover - defensive
+            stored = {}
+        if edition == PRO:
+            stored_allowed = stored.get("allowed_realms")
+            personal_allowed = bool(stored_allowed) and REALM_PERSONAL in stored_allowed
+        else:
+            from memee.storage.realms import current_brain_policy
+
+            allowed = current_brain_policy(session).get("allowed_realms") or []
+            personal_allowed = REALM_PERSONAL in allowed
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar._edition_and_personal: %s", e)
+    return edition, personal_allowed
+
+
+def hub_realm_summary(session) -> dict[str, Any]:
+    """Memory counts per realm + edition for the active brain. Never raises.
+
+    Returns ``{"professional", "personal", "project", "total", "edition",
+    "personal_allowed"}``. A NULL realm (legacy row) counts as professional,
+    matching the F1 default. Brain-scoped like every other read.
+    """
+    from memee.engine.realm_filter import (
+        REALM_PERSONAL,
+        REALM_PROFESSIONAL,
+        REALM_PROJECT,
+    )
+
+    counts = {REALM_PROFESSIONAL: 0, REALM_PERSONAL: 0, REALM_PROJECT: 0}
+    try:
+        from sqlalchemy import func
+
+        from memee.storage.brains import brain_clause
+        from memee.storage.models import Memory
+
+        rows = (
+            session.query(Memory.realm, func.count(Memory.id))
+            .filter(brain_clause())
+            .group_by(Memory.realm)
+            .all()
+        )
+        for realm, n in rows:
+            key = realm or REALM_PROFESSIONAL
+            counts[key] = counts.get(key, 0) + int(n)
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar.hub_realm_summary: %s", e)
+
+    edition, personal_allowed = _edition_and_personal(session)
+    professional = counts.get(REALM_PROFESSIONAL, 0)
+    personal = counts.get(REALM_PERSONAL, 0)
+    project = counts.get(REALM_PROJECT, 0)
+    return {
+        "professional": professional,
+        "personal": personal,
+        "project": project,
+        "total": professional + personal + project,
+        "edition": edition,
+        "personal_allowed": personal_allowed,
+    }
+
+
+def hub_realm_line(summary: dict[str, Any]) -> str:
+    """One menu label: "Memory: N professional · M personal · K project".
+
+    Earned silence: returns "" when the brain holds no memories, so the
+    renderer hides the row on a fresh install.
+    """
+    if not summary or int(summary.get("total") or 0) <= 0:
+        return ""
+    return (
+        f"Memory: {summary['professional']} professional"
+        f" · {summary['personal']} personal"
+        f" · {summary['project']} project"
+    )
+
+
+def hub_profile_lines(session, *, limit: int = 8) -> list[str]:
+    """Profile facts as menu labels ("topic: content"), pinned first. [] if none.
+
+    Empty list is the earned-silence signal — the menu hides the "What Memee
+    remembers about you" section when the profile is empty.
+    """
+    try:
+        from memee.engine.profile import get_profile
+
+        facts = get_profile(session)
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar.hub_profile_lines: %s", e)
+        return []
+    lines: list[str] = []
+    for fact in facts[: max(1, limit)]:
+        content = (fact.content or "").strip().replace("\n", " ")
+        if len(content) > 60:
+            content = content[:57].rstrip() + "…"
+        pin = "📌 " if getattr(fact, "pinned", False) else ""
+        lines.append(f"{pin}{fact.topic}: {content}")
+    return lines
+
+
+def hub_recent_episodes(session, *, limit: int = 5) -> list[str]:
+    """Recent episodes as menu labels ("title (2h ago)"). [] when none.
+
+    Respects the brain sharing policy via ``episodes.timeline`` — personal
+    episodes stay out unless the policy opts them in. Empty list → earned
+    silence (the "Recent activity" section is hidden).
+    """
+    try:
+        from memee.engine.episodes import timeline
+
+        episodes = timeline(session, limit=max(1, limit))
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar.hub_recent_episodes: %s", e)
+        return []
+    out: list[str] = []
+    for ep in episodes:
+        ts = ep.occurred_at.isoformat() if getattr(ep, "occurred_at", None) else None
+        title = (ep.title or "").strip().replace("\n", " ")
+        if len(title) > 48:
+            title = title[:45].rstrip() + "…"
+        out.append(f"{title} ({_relative_time(ts)})")
+    return out
+
+
+def hub_sharing_snapshot(session) -> dict[str, Any]:
+    """State for the personal-sharing toggle: edition, allowed, current on/off."""
+    edition, personal_allowed = _edition_and_personal(session)
+    sharing_on = False
+    try:
+        from memee.engine.realm_filter import REALM_PERSONAL
+        from memee.storage.realms import current_brain_policy
+
+        sharing = current_brain_policy(session).get("sharing") or {}
+        sharing_on = bool(sharing.get(REALM_PERSONAL, False))
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar.hub_sharing_snapshot: %s", e)
+    return {
+        "edition": edition,
+        "personal_allowed": personal_allowed,
+        "sharing_on": sharing_on,
+    }
+
+
+def hub_sharing_line(snapshot: dict[str, Any]) -> str:
+    """Menu label for the sharing toggle. Pro-disabled → an org-policy note."""
+    if not (snapshot or {}).get("personal_allowed"):
+        return "Share personal memory: disabled by org policy"
+    on = bool((snapshot or {}).get("sharing_on"))
+    return "Share personal memory across agents: " + ("ON" if on else "OFF")
+
+
+def hub_set_personal_sharing(session, on: bool) -> bool:
+    """Write ``sharing.personal`` on the active brain's policy. Returns new state.
+
+    A no-op that returns the current state when the personal realm is disabled
+    by org policy (Pro) — the toggle must never override the org switch. Writes
+    through the storage layer (Brain.policy), never the CLI.
+    """
+    snapshot = hub_sharing_snapshot(session)
+    if not snapshot.get("personal_allowed"):
+        return bool(snapshot.get("sharing_on"))
+    try:
+        from memee.engine.realm_filter import REALM_PERSONAL
+        from memee.storage.brains import ensure_brain
+        from memee.storage.models import Brain, current_brain_id
+
+        ensure_brain(session, os.environ.get("MEMEE_BRAIN", "default"))
+        brain = session.get(Brain, current_brain_id())
+        policy = dict(getattr(brain, "policy", None) or {})
+        sharing = dict(policy.get("sharing") or {})
+        sharing[REALM_PERSONAL] = bool(on)
+        policy["sharing"] = sharing
+        brain.policy = policy
+        session.commit()
+        return bool(on)
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar.hub_set_personal_sharing: %s", e)
+        try:
+            session.rollback()
+        except Exception:
+            pass
+        return bool(snapshot.get("sharing_on"))
+
+
+def parse_profile_input(text: str | None) -> tuple[str, str] | None:
+    """Parse the "Edit profile…" window text into ``(topic, content)`` or None.
+
+    Accepts ``topic = content``, ``topic: content``, or a first line topic with
+    the content on following lines. Returns None when either half is empty, so
+    the caller can leave the profile untouched instead of storing garbage.
+    """
+    if not text:
+        return None
+    raw = text.strip()
+    if not raw:
+        return None
+    first, _, rest = raw.partition("\n")
+    topic: str | None = None
+    content: str | None = None
+    for sep in ("=", ":"):
+        if sep in first:
+            head, _, tail = first.partition(sep)
+            topic = head.strip()
+            tail = tail.strip()
+            extra = rest.strip()
+            content = (f"{tail}\n{extra}".strip() if extra else tail).strip()
+            break
+    if topic is None:
+        topic = first.strip()
+        content = rest.strip()
+    if not topic or not content:
+        return None
+    return topic, content
+
+
+def _hub_status_lines() -> list[str]:
+    """Edition / realm / sharing lines for ``memee bar status``. [] on failure.
+
+    Opens one short-lived session (fenced) so the terminal status mirrors the
+    GUI hub. Realm line obeys earned silence (hidden when the brain is empty).
+    """
+    session = _hub_session()
+    if session is None:
+        return []
+    try:
+        summary = hub_realm_summary(session)
+        lines = [f"  Edition: {summary.get('edition', 'personal')}"]
+        realm_line = hub_realm_line(summary)
+        if realm_line:
+            lines.append(f"  {realm_line}")
+        lines.append(f"  {hub_sharing_line(hub_sharing_snapshot(session))}")
+        return lines
+    except Exception as e:  # pragma: no cover - defensive
+        logger.debug("bar._hub_status_lines: %s", e)
+        return []
+    finally:
+        try:
+            session.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+
 # ── Actions ─────────────────────────────────────────────────────────
 
 
@@ -183,7 +596,9 @@ def _spawn_dream() -> None:
     home = Path(os.environ.get("MEMEE_HOME", str(Path.home() / ".memee")))
     log_path = home / "bar-dream.log"
     try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+        from memee.perms import touch_private
+
+        touch_private(log_path)  # created 0600, like every Memee log
         with log_path.open("ab") as fh:
             subprocess.Popen(
                 ["memee", "dream"],
@@ -233,33 +648,62 @@ def _build_app():
                 title="●",
                 quit_button=None,  # We supply our own "Quit Memee bar".
             )
-            # Menu order (v2.4.4):
-            #   update-notice (hidden when up to date)
-            #   ─
-            #   status header
-            #   ─
-            #   last brief / last learn / totals
-            #   impact summary (hidden when no signal)
-            #   ─
-            #   actions
-            #   ─
-            #   quit
+            # v2.6.1 — menu redesigned around what a *person* does, not what the
+            # engine stores. A menubar dropdown is a status + quick-action
+            # surface (like Dropbox / 1Password), NOT where you browse memory.
+            # So: one plain status line, then only actions that DO something in
+            # plain language, then Quit. Every top-level item is clickable — no
+            # grey info rows, no jargon (dream / canon / realm / owner code /
+            # brief / impact never appear at the top level). Rich browsing/
+            # editing belongs in the app window (native, next phase).
+            #
+            # References kept in dicts so refresh()/refresh_hub() update by
+            # reference — no title-walking, no index drift.
+            self._info: dict[str, Any] = {
+                "update": rumps.MenuItem("Update available — get it", callback=self.on_open_update),
+                # Plain status headline. Clicking re-checks / opens nothing
+                # destructive; kept clickable so it isn't greyed.
+                "header": rumps.MenuItem("Memee is on", callback=self.on_refresh_click),
+            }
+            self._hub_items: dict[str, Any] = {
+                # Primary action: make Memee useful by connecting an AI app.
+                "connect": rumps.MenuItem("Connect an AI app…"),
+                "conn_copy": rumps.MenuItem("Copy connection link", callback=self.on_copy_connector_url),
+                "conn_qr": rumps.MenuItem("Show QR code", callback=self.on_show_qr),
+                "conn_code": rumps.MenuItem("Copy setup code", callback=self.on_copy_owner_code),
+                # Memory, in plain terms.
+                "tell": rumps.MenuItem("Tell Memee about you…", callback=self.on_edit_profile),
+                "remembers": rumps.MenuItem("What Memee remembers"),  # submenu, filled on demand
+                "sharing": rumps.MenuItem(
+                    "Share personal memory with apps", callback=self.on_toggle_sharing
+                ),
+            }
+
+            # "Connect an AI app…" ▸ — the three ways to hand the link to a client.
+            conn = self._hub_items["connect"]
+            conn.add(self._hub_items["conn_copy"])
+            conn.add(self._hub_items["conn_qr"])
+            conn.add(self._hub_items["conn_code"])
+
             self.menu = [
-                rumps.MenuItem("↑ v? available", callback=self.on_open_update),
+                self._info["update"],
                 None,
-                rumps.MenuItem("● standby · no activity yet"),
+                self._info["header"],
                 None,
-                rumps.MenuItem("Last brief: —"),
-                rumps.MenuItem("Last learn: —"),
-                rumps.MenuItem("—"),
-                rumps.MenuItem("How Memee helped (7d): —"),
+                self._hub_items["connect"],
+                self._hub_items["tell"],
+                self._hub_items["remembers"],
+                self._hub_items["sharing"],
                 None,
-                rumps.MenuItem("Open last brief", callback=self.on_open_state),
-                rumps.MenuItem("Run `memee dream`", callback=self.on_dream),
-                None,
-                rumps.MenuItem("Quit Memee bar", callback=rumps.quit_application),
+                rumps.MenuItem("Quit Memee", callback=rumps.quit_application),
             ]
+            #: Cached connector status, refreshed with the rest of the menu.
+            #: The click handlers read this instead of shelling out again.
+            self._connector: dict[str, Any] = {}
             self.refresh()
+            # One DB-backed hub read at startup. NOT wired into the 60 s timer
+            # or the file-watcher — those stay DB-free so nothing polls SQLite.
+            self.refresh_hub()
 
         def refresh(self, *_args: object) -> None:
             """Reload state.json and update every menu label.
@@ -274,49 +718,34 @@ def _build_app():
             except Exception as e:
                 logger.debug("bar.refresh: %s", e)
                 return
+            # Connector status: launchctl + tailscale, not SQLite — so this
+            # respects the "never poll the DB" rule. Cached for the click
+            # handlers so they don't each re-shell-out.
+            self._connector = _read_connector_status()
             try:
-                # Resolve menu items by key — order is fixed in __init__
-                # but title-based access decouples from index drift.
-                update_item = self.menu.get("↑ v? available")
+                info = self._info
+                # Update notice — earned silence when up to date.
                 update_line = strings.get("update") or ""
-                if update_item is not None:
-                    if update_line:
-                        update_item.title = update_line
-                        update_item.hidden = False
-                    else:
-                        update_item.hidden = True
+                info["update"].title = update_line or "Update available — get it"
+                info["update"].hidden = not update_line
 
-                # The status / last_brief / last_learn / totals trio is
-                # always shown — the row exists, only its text changes.
-                items = list(self.menu.values())
-                # Walk by content not index; tolerates the hidden-aware
-                # rumps menu list when items get muted. Skip separator
-                # items (``rumps.SeparatorMenuItem`` has no ``.title``).
-                for it in items:
-                    if not hasattr(it, "title"):
-                        continue
-                    title = it.title or ""
-                    if title.startswith("●"):
-                        it.title = strings["status"]
-                    elif title.startswith("Last brief"):
-                        it.title = strings["last_brief"]
-                    elif title.startswith("Last learn"):
-                        it.title = strings["last_learn"]
-                    elif (
-                        title == "—"
-                        or ("memories" in title and "canon" in title)
-                        or title.startswith("memee.db empty")
-                    ):
-                        it.title = strings["totals"]
-                    elif title.startswith("How Memee helped"):
-                        impact_line = strings.get("impact") or ""
-                        if impact_line:
-                            it.title = impact_line
-                            it.hidden = False
-                        else:
-                            it.hidden = True
+                # Plain-language status headline. "Memee is on" always (the app
+                # is running); append connection state when an app is linked.
+                connected = bool(self._connector.get("connected"))
+                info["header"].title = (
+                    "Memee is on · connected" if connected else "Memee is on"
+                )
+                # The "Connect an AI app…" parent shows a ✓ once connected.
+                self._hub_items["connect"].title = (
+                    "Connected apps ✓" if connected else "Connect an AI app…"
+                )
             except (IndexError, KeyError) as e:
                 logger.debug("bar.refresh layout drift: %s", e)
+
+        def on_refresh_click(self, _sender: object) -> None:
+            """Header click: re-read status (harmless, non-destructive)."""
+            self.refresh()
+            self.refresh_hub()
 
         # ── Action: open PyPI / brew page for an upgrade ─────────
         def on_open_update(self, _sender: object) -> None:
@@ -342,6 +771,232 @@ def _build_app():
             # Immediate refresh so the popover reflects the totals
             # rumble that dream's first phase will eventually trigger.
             self.refresh()
+
+        # ── Memory hub (F3) ─────────────────────────────────────
+
+        def refresh_hub(self, *_args: object) -> None:
+            """Repopulate the DB-backed hub sections. Called at startup and
+            after a user action — never from the timer/watcher (no DB poll).
+
+            Each section obeys earned silence: an empty helper result hides
+            the row/submenu entirely.
+            """
+            try:
+                import functools
+
+                import rumps
+            except Exception:  # pragma: no cover - GUI dependent
+                return
+            session = _hub_session()
+            if session is None:
+                return
+            try:
+                items = self._hub_items
+
+                # The realm counts ride on the clickable "Memory" parent title
+                # (e.g. "Memory · 4 pro · 1 personal · 0 project") instead of a
+                # grey child row — so the headline number shows without adding
+                # a non-clickable line.
+                # "What Memee remembers" ▸ — one flat, readable submenu. Each
+                # profile fact is CLICKABLE and clicking it forgets it (so no
+                # item is inert). Recent activity is shown under a clear
+                # "Recent (view only)" label. Empty → a single plain hint, so
+                # a new user always sees what the item is for.
+                rem = items["remembers"]
+                rem.clear()
+                from memee.engine.profile import get_profile
+
+                try:
+                    facts = get_profile(session)
+                except Exception:
+                    facts = []
+                elines = hub_recent_episodes(session)
+
+                if not facts and not elines:
+                    hint = rumps.MenuItem("Nothing yet — use “Tell Memee about you…”")
+                    hint.set_callback(None)
+                    rem.add(hint)
+                else:
+                    if facts:
+                        for fact in facts:
+                            label = f"{fact.topic}: {fact.content}"
+                            if len(label) > 48:
+                                label = label[:47] + "…"
+                            rem.add(
+                                rumps.MenuItem(
+                                    label,
+                                    callback=functools.partial(
+                                        self.on_remove_fact, topic=fact.topic
+                                    ),
+                                )
+                            )
+                        forget_hint = rumps.MenuItem("  (click a line above to forget it)")
+                        forget_hint.set_callback(None)
+                        rem.add(forget_hint)
+                    if elines:
+                        rem.add(rumps.separator)
+                        header = rumps.MenuItem("Recent (view only)")
+                        header.set_callback(None)
+                        rem.add(header)
+                        for ln in elines:
+                            it = rumps.MenuItem(ln)
+                            it.set_callback(None)
+                            rem.add(it)
+
+                # Sharing toggle — plain label with a ✓/✗, greyed when org
+                # policy forbids the personal realm.
+                snap = hub_sharing_snapshot(session)
+                sh = items["sharing"]
+                if not snap.get("personal_allowed"):
+                    sh.title = "Share personal memory: off (org policy)"
+                    sh.set_callback(None)
+                else:
+                    on = bool(snap.get("sharing_on"))
+                    sh.title = (
+                        "Share personal memory with apps  ✓" if on
+                        else "Share personal memory with apps"
+                    )
+                    sh.set_callback(self.on_toggle_sharing)
+            except Exception as e:  # pragma: no cover - GUI dependent
+                logger.debug("bar.refresh_hub: %s", e)
+            finally:
+                try:
+                    session.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+
+        def on_toggle_sharing(self, _sender: object) -> None:
+            """Flip ``sharing.personal`` on the brain policy (never in Pro-off)."""
+            session = _hub_session()
+            if session is None:
+                return
+            try:
+                snap = hub_sharing_snapshot(session)
+                if not snap.get("personal_allowed"):
+                    _notify(
+                        "Personal sharing disabled",
+                        "Your org policy keeps personal memory off.",
+                    )
+                    return
+                new_state = hub_set_personal_sharing(session, not snap["sharing_on"])
+                _notify(
+                    "Personal memory sharing",
+                    "ON — agents now see it" if new_state else "OFF — kept private",
+                )
+            finally:
+                try:
+                    session.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+            self.refresh_hub()
+
+        def on_edit_profile(self, _sender: object) -> None:
+            """Prompt for a fact ("topic = content") and pin it to the profile."""
+            try:
+                import rumps
+
+                response = rumps.Window(
+                    title="Edit profile",
+                    message="Add a fact:  topic = content  (or  topic: content)",
+                    default_text="",
+                    ok="Save",
+                    cancel="Cancel",
+                    dimensions=(360, 100),
+                ).run()
+            except Exception as e:  # pragma: no cover - GUI dependent
+                logger.debug("bar.edit_profile window: %s", e)
+                return
+            if not getattr(response, "clicked", False):
+                return
+            parsed = parse_profile_input(getattr(response, "text", ""))
+            if parsed is None:
+                _notify("Profile unchanged", "Use  topic = content")
+                return
+            topic, content = parsed
+            session = _hub_session()
+            if session is None:
+                return
+            try:
+                from memee.engine.profile import set_fact
+
+                set_fact(session, topic, content, pinned=True, source="menubar")
+                _notify("Profile updated", topic)
+            except ValueError as e:
+                # Hard-blocked content (IDs / credentials) or empty field.
+                _notify("Not saved", str(e))
+            except Exception as e:  # pragma: no cover - defensive
+                logger.debug("bar.edit_profile set_fact: %s", e)
+            finally:
+                try:
+                    session.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+            self.refresh_hub()
+
+        def on_remove_fact(self, _sender: object, topic: str = "") -> None:
+            """Forget one profile fact by topic (from the Forget submenu)."""
+            if not topic:
+                return
+            session = _hub_session()
+            if session is None:
+                return
+            try:
+                from memee.engine.profile import remove_fact
+
+                if remove_fact(session, topic):
+                    _notify("Forgotten", topic)
+            except Exception as e:  # pragma: no cover - defensive
+                logger.debug("bar.remove_fact: %s", e)
+            finally:
+                try:
+                    session.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+            self.refresh_hub()
+
+        # ── Connector actions (v2.4.19) ─────────────────────────
+
+        def on_copy_connector_url(self, _sender: object) -> None:
+            """Click the connector line → copy its paste URL to the clipboard."""
+            url = (self._connector or {}).get("url") or ""
+            if url and _copy_to_clipboard(url):
+                _notify("Connector URL copied", url)
+            else:
+                _notify(
+                    "No connector yet",
+                    "Run `memee connector up` to create one.",
+                )
+
+        def on_copy_owner_code(self, _sender: object) -> None:
+            """Copy the owner code so the user can paste it into the app's
+            approval screen. Read through the connector module (which reads
+            it through oauth) — never generated here."""
+            try:
+                from memee.connector import connector_code
+                code = connector_code()
+            except Exception:
+                code = ""
+            if code and _copy_to_clipboard(code):
+                _notify("Owner code copied", "Paste it in the app to approve.")
+            else:
+                _notify("Owner code unavailable", "Try `memee connector code`.")
+
+        def on_show_qr(self, _sender: object) -> None:
+            """Show a scannable QR of the connector URL (or the URL as text)."""
+            url = (self._connector or {}).get("url") or ""
+            if not url:
+                _notify("No connector yet", "Run `memee connector up` first.")
+                return
+            try:
+                import rumps
+
+                rumps.alert(
+                    title="Scan to connect",
+                    message=render_qr_text(url),
+                    ok="Done",
+                )
+            except Exception as e:  # pragma: no cover - GUI dependent
+                logger.debug("bar.qr: %s", e)
 
         # ── Timer fallback (60 s) ───────────────────────────────
 

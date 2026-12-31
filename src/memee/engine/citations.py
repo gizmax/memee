@@ -48,13 +48,21 @@ def cite_token(memory_id: str) -> str:
     return f"[mem:{short_hash(memory_id)}]"
 
 
-def resolve(session: Session, hash_or_id: str) -> Memory | None:
+def resolve(
+    session: Session, hash_or_id: str, *, include_staged: bool = False
+) -> Memory | None:
     """Look up a memory by short hash, dashed prefix, or full UUID.
 
     Returns ``None`` when nothing matches OR when more than one memory
     shares the prefix (caller must surface a clean ambiguity error —
     silently picking one would let a citation drift to a different
     memory after a future insert).
+
+    Always scoped to the active brain. ``include_staged`` (default False)
+    also hides staged drafts: a citation handle must not resolve a draft that
+    is not yet a circulating fact. The admin surfaces (``memee stage`` /
+    ``history`` / ``diff``) pass ``include_staged=True`` — a staged memory you
+    cannot address by hash is a staged memory you cannot review.
     """
     if not hash_or_id:
         return None
@@ -64,8 +72,24 @@ def resolve(session: Session, hash_or_id: str) -> Memory | None:
     if raw.startswith("[mem:") and raw.endswith("]"):
         raw = raw[len("[mem:") : -1]
 
+    # A citation handle resolves only within the active brain and only to a
+    # circulating (non-staged) memory — a handle minted in one brain's briefing
+    # must not resolve another brain's memory, and a staged draft is not yet a
+    # citable fact. This is the second line of defence behind brain-scoped
+    # briefings; both `memee cite`/`why`/`show` and MCP `memory_get` go through
+    # here. (Realm stays visible: locally resolving your own personal memory by
+    # its own hash is the point of `memee show`.)
+    from memee.storage.brains import active_brain
+    from memee.storage.staging import active_memories
+
+    def _scoped():
+        q = session.query(Memory)
+        if not include_staged:
+            q = active_memories(q)
+        return active_brain(q)
+
     # Try direct lookup first (full UUID hits the PK index).
-    direct = session.get(Memory, raw)
+    direct = _scoped().filter(Memory.id == raw).first()
     if direct is not None:
         return direct
 
@@ -73,7 +97,7 @@ def resolve(session: Session, hash_or_id: str) -> Memory | None:
     # of `id`. Note: SQLAlchemy `like` is case-sensitive on SQLite by
     # default; UUID4s are lowercase so this matches the on-disk shape.
     candidates = (
-        session.query(Memory).filter(Memory.id.like(f"{raw}%")).limit(2).all()
+        _scoped().filter(Memory.id.like(f"{raw}%")).limit(2).all()
     )
     if len(candidates) == 1:
         return candidates[0]
@@ -87,7 +111,7 @@ def resolve(session: Session, hash_or_id: str) -> Memory | None:
     # hash that crosses a dash boundary in the underlying UUID.
     if len(raw) <= SHORT_HASH_LEN:
         scan = (
-            session.query(Memory)
+            _scoped()
             .filter(Memory.id.like(f"{raw[:1]}%"))  # cheap shard
             .all()
         )
@@ -197,10 +221,82 @@ def lineage(session: Session, memory: Memory) -> list[dict]:
     return out
 
 
+def describe(session: Session, memory: Memory) -> dict:
+    """Full inspectable record for one memory — body, metadata, lineage.
+
+    Backs both ``memee show`` and the ``memory_get`` MCP tool, so the CLI
+    and an agent see byte-identical facts. ``memee cite`` deliberately
+    stays lineage-only: it answers "where did this claim come from",
+    while this answers "what does it actually say".
+
+    The briefing only ever renders a title plus a ~200-char excerpt
+    (``router._snippet``); this is the documented route back to the
+    unabridged text the excerpt was cut from — "fold, don't truncate".
+    """
+    ap = memory.anti_pattern
+    dec = memory.decision
+
+    projects: list[str] = []
+    for pm in memory.projects or []:
+        if pm.project and pm.project.name and pm.project.name not in projects:
+            projects.append(pm.project.name)
+
+    from memee.engine.gloss import own_summary
+
+    payload: dict = {
+        "id": memory.id,
+        "cite": cite_token(memory.id),
+        "type": memory.type,
+        "title": memory.title,
+        "content": memory.content,
+        "summary": own_summary(memory),
+        "tags": list(memory.tags or []),
+        "maturity": memory.maturity,
+        "confidence": memory.confidence_score,
+        "quality_score": memory.quality_score,
+        "is_authoritative": bool(memory.is_authoritative),
+        "validation_count": memory.validation_count or 0,
+        "invalidation_count": memory.invalidation_count or 0,
+        "application_count": memory.application_count or 0,
+        "project_count": memory.project_count or 0,
+        "projects": projects,
+        # Provenance: who/what recorded it and where it came from.
+        "source_type": memory.source_type,
+        "source_agent": memory.source_agent,
+        "source_model": memory.source_model,
+        "source_url": memory.source_url,
+        "created_at": _iso(memory.created_at),
+        "updated_at": _iso(memory.updated_at),
+        "last_validated_at": _iso(memory.last_validated_at),
+        "last_applied_at": _iso(memory.last_applied_at),
+        "lineage": lineage(session, memory),
+    }
+    from memee.engine.currency import outdated
+
+    if changed := outdated(memory):
+        payload["outdated"] = changed
+    if ap is not None:
+        payload["anti_pattern"] = {
+            "severity": ap.severity,
+            "trigger": ap.trigger,
+            "consequence": ap.consequence,
+            "alternative": ap.alternative or "",
+        }
+    if dec is not None:
+        payload["decision"] = {
+            "chosen": dec.chosen,
+            "alternatives": dec.alternatives or [],
+        }
+    return payload
+
+
 def confirm_citation(
     session: Session,
     memory: Memory,
     note: str = "",
+    *,
+    actor_agent: str = "",
+    actor_session: str = "",
 ) -> dict:
     """Manually confirm an agent applied this memory — a soft validation.
 
@@ -235,6 +331,29 @@ def confirm_citation(
         }
     )
     memory.evidence_chain = chain
+
+    # Leave a trace in the audit trail. Two reasons: an operator asking
+    # "who said this worked?" gets an answer, and implicit outcome learning
+    # (``engine/outcome``) reads this trail to avoid counting one
+    # confirmation twice — a confirm on a memory a *briefing* surfaced never
+    # sets ``accepted_memory_id``, because ``reconcile_acceptance`` skips
+    # briefing events on purpose.
+    #
+    # Logged as ``validate_cited`` — proven use, distinct from the blanket
+    # outcome credit — and signed by whoever cited it (never the memory's
+    # own author, which is what a plain ``validate`` used to fall back to).
+    try:
+        from memee.provenance import current_agent
+        from memee.storage.audit import ACTION_VALIDATE_CITED, log_event
+
+        log_event(
+            session, ACTION_VALIDATE_CITED, memory,
+            actor_agent=actor_agent or current_agent("cli"),
+            actor_session=actor_session,
+        )
+    except Exception:
+        pass
+
     session.commit()
 
     # Close the retrieval-feedback loop: credit the most recent search that
@@ -246,7 +365,8 @@ def confirm_citation(
     try:
         from memee.engine.telemetry import reconcile_acceptance
 
-        reconciled_event_id = reconcile_acceptance(session, memory.id)
+        reconciled_event_id = reconcile_acceptance(
+            session, memory.id, session_id=actor_session)
     except Exception:
         pass
 

@@ -64,11 +64,13 @@ def sync_memory_tags(session: Session, memory: Memory) -> None:
     """
     with session.begin_nested():
         session.query(MemoryTag).filter(MemoryTag.memory_id == memory.id).delete()
-        if memory.tags:
-            for t in memory.tags:
-                t_lower = (t or "").strip().lower()
-                if t_lower:
-                    session.add(MemoryTag(memory_id=memory.id, tag=t_lower))
+        # Dedupe on the NORMALIZED value: MemoryTag's PK is (memory_id, tag), so
+        # two JSON tags that fold to the same value ("Python"/"python", "api"/
+        # " api ", "café"/"CAFÉ") would double-INSERT the same PK and abort the
+        # whole write with an IntegrityError — which hit record, dedup-merge
+        # (mixed casing across agents), and import (varying project-name casing).
+        for t_lower in {(t or "").strip().lower() for t in memory.tags or []} - {""}:
+            session.add(MemoryTag(memory_id=memory.id, tag=t_lower))
 
 
 def sync_project_tags(session: Session, project: Project) -> None:
@@ -97,12 +99,11 @@ def rebuild_all_tag_indexes(session: Session) -> dict:
         session.flush()
 
         for m in session.query(Memory).all():
-            if m.tags:
-                for t in m.tags:
-                    t_lower = (t or "").strip().lower()
-                    if t_lower:
-                        session.add(MemoryTag(memory_id=m.id, tag=t_lower))
-                        mem_count += 1
+            # Dedupe on the normalized value (see sync_memory_tags) so a memory
+            # with case/whitespace-colliding tags doesn't abort the rebuild.
+            for t_lower in {(t or "").strip().lower() for t in m.tags or []} - {""}:
+                session.add(MemoryTag(memory_id=m.id, tag=t_lower))
+                mem_count += 1
 
         for p in session.query(Project).all():
             for t in _expand_project_tags(p):

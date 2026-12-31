@@ -29,7 +29,7 @@ def test_merge_into_empty_config():
     """A bare config gets every Memee event written."""
     cfg = merge_hooks({})
     events = set(cfg["hooks"].keys())
-    assert events == {"SessionStart", "UserPromptSubmit", "Stop"}
+    assert events == {"SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"}
     for event, blocks in cfg["hooks"].items():
         assert isinstance(blocks, list) and len(blocks) == 1
         block = blocks[0]
@@ -180,12 +180,17 @@ def test_merge_collapses_unmarked_memee_entries():
                 in {"brief", "learn", "pulse", "doctor"}
             )
         ]
-        # Exactly ONE Memee entry per event after collapse.
-        assert len(memee_entries) == 1, (
-            f"{event}: expected 1 Memee entry, got {len(memee_entries)}"
+        # Exactly the canonical set per event after collapse — one entry for
+        # most events, two for SessionStart (brief + `learn --catch-up`);
+        # the unmarked duplicates are gone either way.
+        from memee.hooks_config import memee_hook_definitions
+
+        expected = len(memee_hook_definitions()[event])
+        assert len(memee_entries) == expected, (
+            f"{event}: expected {expected} Memee entries, got {len(memee_entries)}"
         )
-        # And it carries the marker.
-        assert memee_entries[0].get(MEMEE_MARK) is True
+        # And every one carries the marker.
+        assert all(e.get(MEMEE_MARK) is True for e in memee_entries)
 
 
 def test_merge_drops_empty_matcher_blocks():
@@ -240,7 +245,7 @@ def test_merge_replaces_existing_memee_hook_on_re_run():
         if e.get(MEMEE_MARK)
     ]
     assert all("--old-flag" not in c for c in commands)
-    assert any("memee brief" in c for c in commands)
+    assert any("memee brief" in c or "memee-hook-brief" in c for c in commands)
 
 
 def test_remove_memee_hooks_leaves_user_hooks_intact():
@@ -279,11 +284,11 @@ def test_remove_strips_empty_root_when_only_memee_was_there():
 
 
 def test_diff_hooks_reports_added_on_fresh_install():
-    """diff_hooks shows the three Memee events as added when starting empty."""
+    """diff_hooks shows every Memee event as added when starting empty."""
     after = merge_hooks({})
     diff = diff_hooks({}, after)
     assert set(diff["added"].keys()) == {
-        "SessionStart", "UserPromptSubmit", "Stop"
+        "SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"
     }
 
 
@@ -303,7 +308,7 @@ def test_install_into_missing_file_creates_file(tmp_path):
     cfg = json.loads(path.read_text())
     assert "hooks" in cfg
     assert set(cfg["hooks"].keys()) == {
-        "SessionStart", "UserPromptSubmit", "Stop"
+        "SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"
     }
 
 

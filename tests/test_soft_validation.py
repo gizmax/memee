@@ -120,3 +120,59 @@ def test_repeated_confirms_compound_confidence(session, org):
     c2 = m.confidence_score
     assert c1 > c0
     assert c2 > c1
+
+
+# ── A confidence with no counted history is a prior, not a reset ─────────
+#
+# Pack-installed and imported rows are born with a confidence and zero
+# validation history. ``_backfill_alpha_beta`` used to skip them, so the very
+# next soft nudge computed the posterior from the *uniform* prior: a 0.95
+# memory answered "yes, still true" came back at 0.6 and dropped from canon to
+# hypothesis, while the CLI printed "confidence nudged up".
+
+
+def test_prior_is_seeded_from_the_stored_confidence(session, org):
+    from memee.engine.confidence import _backfill_alpha_beta, _posterior_mean
+
+    m = _mk(session, org, confidence_score=0.95)
+    _backfill_alpha_beta(m)
+    assert _posterior_mean(m) == pytest.approx(0.95)
+    assert m.alpha > 0 and m.beta > 0
+
+
+def test_soft_validate_never_lowers_a_confident_memory(session, org):
+    m = _mk(session, org, confidence_score=0.95,
+            maturity=MaturityLevel.CANON.value)
+    after = soft_validate(m)
+    assert after >= 0.95
+    assert m.maturity == MaturityLevel.CANON.value
+
+
+def test_soft_invalidate_never_raises_a_weak_memory(session, org):
+    from memee.engine.confidence import soft_invalidate
+
+    m = _mk(session, org, confidence_score=0.3)
+    after = soft_invalidate(m)
+    assert after <= 0.3
+
+
+def test_a_fresh_memory_at_the_uniform_prior_is_untouched(session, org):
+    """conf 0.5 IS the uniform prior — the seeding must be a no-op there."""
+    from memee.engine.confidence import _backfill_alpha_beta
+
+    m = _mk(session, org, confidence_score=0.5)
+    _backfill_alpha_beta(m)
+    assert (m.alpha, m.beta) == (1.0, 1.0)
+
+
+def test_counted_history_still_wins_over_the_seeded_prior(session, org):
+    """A row that later accumulates counts migrates on the n-based formula —
+    the seed must not lock it out of the legacy back-fill."""
+    from memee.engine.confidence import _backfill_alpha_beta
+
+    m = _mk(session, org, confidence_score=0.9)
+    _backfill_alpha_beta(m)          # seeded prior (no counts yet)
+    m.validation_count = 10
+    _backfill_alpha_beta(m)          # counts appeared
+    assert m.alpha == pytest.approx(0.9 * 10 + 1.0)
+    assert m.beta == pytest.approx(0.1 * 10 + 1.0)

@@ -207,7 +207,7 @@ def test_router_renders_layer07_block(session, monkeypatch):
     # v2.4.10: bullets carry an evidence prefix between glyph and title,
     # e.g. "? [mem:6bc2ae7b · canon 83%] Stale canon worth re-checking".
     assert re.search(
-        r"\? \[mem:[0-9a-f]{8} · \w+ \d+%\] Stale canon worth re-checking",
+        r"\? \[mem:[0-9a-f]{8} · \w+ \d+% · [\d-]{10}\] Stale canon worth re-checking",
         out,
     )
     # Stale canon must appear ONLY ONCE — Layer 0.7 took it, the

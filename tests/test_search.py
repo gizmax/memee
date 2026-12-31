@@ -206,3 +206,24 @@ def test_sanitize_and_vs_or_operator():
     assert _sanitize_fts_query("retry backoff", operator="OR") == '"retry" OR "backoff"'
     # Invalid operator falls back to AND rather than injecting arbitrary text.
     assert _sanitize_fts_query("retry backoff", operator="NEAR") == '"retry" AND "backoff"'
+
+
+def test_mixed_dimension_embeddings_do_not_kill_vector_search(session):
+    """A model/dim swap without `embed --rebuild` leaves mixed-dim rows; the
+    numpy matrix build must skip the odd-dim rows, not raise (which the caller
+    swallowed, disabling vector search for every query) — loop iter 7, agent S."""
+    from memee.engine.search import _embedded_corpus_matrix
+
+    # Two rows at dim 4, one straggler at dim 8.
+    for i, dim in enumerate((4, 4, 8)):
+        m = Memory(type=MemoryType.PATTERN.value, title=f"Embedded memory {i} here",
+                   content="body content here")
+        m.embedding = [0.1] * dim
+        session.add(m)
+    session.commit()
+
+    entry = _embedded_corpus_matrix(session)
+    assert entry is not None, "vector corpus build returned None (crash swallowed?)"
+    # Only the modal-dim rows survive; the ragged asarray never happens.
+    assert entry["matrix"].shape == (2, 4)
+    assert len(entry["ids"]) == 2

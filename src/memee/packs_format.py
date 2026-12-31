@@ -27,6 +27,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -228,8 +229,10 @@ def memory_to_export_dict(mem) -> dict:
         row["maturity"] = mem.maturity
     if mem.confidence_score is not None:
         row["confidence"] = float(mem.confidence_score)
-    if mem.summary:
-        row["summary"] = mem.summary
+    from memee.engine.gloss import own_summary
+
+    if own_summary(mem):
+        row["summary"] = own_summary(mem)
     # Anti-pattern severity is stored on the AntiPattern child row.
     ap = getattr(mem, "anti_pattern", None)
     if ap is not None and getattr(ap, "severity", None):
@@ -362,21 +365,39 @@ def _add_member(tar: tarfile.TarFile, name: str, data: bytes) -> None:
     tar.addfile(info, io.BytesIO(data))
 
 
+_MAX_PACK_DECOMPRESSED_BYTES = int(
+    os.environ.get("MEMEE_MAX_PACK_DECOMPRESSED_BYTES", 128 * 1024 * 1024)
+)
+
+
 def read_pack(src_path: Path | str) -> PackBundle:
     """Read and parse a ``.memee`` file. Raises ValueError on missing
-    required members.
+    required members or a non-gzip / corrupt file.
     """
     src_path = Path(src_path)
-    with gzip.open(src_path, "rb") as gz:
-        with tarfile.open(fileobj=gz, mode="r") as tar:
-            return _bundle_from_tar(tar)
+    try:
+        with gzip.open(src_path, "rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r") as tar:
+                return _bundle_from_tar(tar)
+    except (OSError, tarfile.TarError) as e:
+        # gzip.BadGzipFile / tar errors are OSError, not ValueError — normalize
+        # so callers (CLI pack verify/install) surface a clean "not a valid
+        # .memee pack" instead of a raw traceback on a junk/corrupt file.
+        raise ValueError(f"not a valid .memee pack: {e}") from e
 
 
 def read_pack_from_bytes(data: bytes) -> PackBundle:
-    """Read a ``.memee`` file from raw bytes (e.g. a downloaded URL body)."""
-    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gz:
-        with tarfile.open(fileobj=gz, mode="r") as tar:
-            return _bundle_from_tar(tar)
+    """Read a ``.memee`` file from raw bytes (e.g. a downloaded URL body).
+
+    Raises ValueError on a non-gzip / corrupt payload (normalizing gzip/tar
+    OSErrors) so callers can catch one exception type.
+    """
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r") as tar:
+                return _bundle_from_tar(tar)
+    except (OSError, tarfile.TarError) as e:
+        raise ValueError(f"not a valid .memee pack: {e}") from e
 
 
 def _bundle_from_tar(tar: tarfile.TarFile) -> PackBundle:
@@ -384,6 +405,11 @@ def _bundle_from_tar(tar: tarfile.TarFile) -> PackBundle:
     memories_bytes: bytes | None = None
     signature: bytes | None = None
     pubkey_pem: bytes | None = None
+    # gzip-bomb defence: a few-KB .memee can decompress to gigabytes. Bound the
+    # total decompressed bytes read across all members and stop the moment the
+    # ceiling is crossed, so a malicious pack can never expand past it in RAM.
+    budget = _MAX_PACK_DECOMPRESSED_BYTES
+    total = 0
     for member in tar.getmembers():
         if not member.isfile():
             continue
@@ -392,7 +418,15 @@ def _bundle_from_tar(tar: tarfile.TarFile) -> PackBundle:
         f = tar.extractfile(member)
         if f is None:
             continue
-        data = f.read()
+        # Read one byte past the remaining budget: enough to detect an overflow
+        # without materializing the whole (possibly enormous) member.
+        data = f.read(budget - total + 1)
+        total += len(data)
+        if total > budget:
+            raise ValueError(
+                f"pack decompresses past the {budget}-byte cap "
+                f"(MEMEE_MAX_PACK_DECOMPRESSED_BYTES) — refusing (gzip bomb?)"
+            )
         if name == "manifest.toml":
             manifest_bytes = data
         elif name == "memories.jsonl":

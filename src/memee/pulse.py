@@ -298,10 +298,12 @@ def _query_recent_canon(session, since: datetime) -> list[dict]:
     consumer doesn't have to learn the proxy detail at the call site —
     this is the same lie the digest tells, encoded in one place.
     """
+    from memee.storage.brains import active_brain
     from memee.storage.models import MaturityLevel, Memory
+    from memee.storage.staging import active_memories
 
     rows = (
-        session.query(Memory)
+        active_brain(active_memories(session.query(Memory)))
         .filter(Memory.maturity == MaturityLevel.CANON.value)
         .filter(Memory.updated_at.isnot(None))
         .filter(Memory.updated_at >= since)
@@ -338,10 +340,12 @@ def _query_needs_review(session) -> list[dict]:
     """
     from sqlalchemy import or_
 
+    from memee.storage.brains import active_brain
     from memee.storage.models import MaturityLevel, Memory
+    from memee.storage.staging import active_memories
 
     rows = (
-        session.query(Memory)
+        active_brain(active_memories(session.query(Memory)))
         .filter(Memory.maturity == MaturityLevel.HYPOTHESIS.value)
         .filter(Memory.confidence_score < 0.4)
         .filter(or_(Memory.invalidation_count > 0, Memory.validation_count > 0))

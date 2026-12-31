@@ -54,6 +54,8 @@ W_CONFIDENCE = 0.08
 # tuned-by-hand defaults below. See .bench/v2_grid_search_log.json for
 # the full sweep + per-cluster artefacts.
 RRF_K = 40
+#: Rank factor of a decision a newer one replaced (``engine/supersede``).
+SUPERSEDED_FACTOR = 0.3
 
 # Title boost: exact query or ≥3-word contiguous substring match (applied at most once).
 TITLE_PHRASE_BOOST = 1.3
@@ -213,7 +215,8 @@ def _embedded_corpus_matrix(session: Session):
     key = id(bind)
     rev_row = session.execute(
         text(
-            "SELECT MAX(updated_at), COUNT(*) FROM memories WHERE embedding IS NOT NULL"
+            "SELECT MAX(updated_at), COUNT(*), COUNT(summary) FROM memories "
+            "WHERE embedding IS NOT NULL"
         )
     ).fetchone()
     if rev_row is None:
@@ -221,7 +224,8 @@ def _embedded_corpus_matrix(session: Session):
     rev_max, count = rev_row[0], int(rev_row[1] or 0)
     if count == 0:
         return None
-    revision = (rev_max, count)
+    # A gloss changes the vector without touching ``updated_at``.
+    revision = (rev_max, count, rev_row[2])
 
     cached = _EMBED_MATRIX_CACHE.get(key)
     if cached is not None and cached["revision"] == revision:
@@ -261,6 +265,28 @@ def _embedded_corpus_matrix(session: Session):
 
     if not vecs:
         return None
+    # Dimension guard. A model/dim swap followed by a plain ``memee embed``
+    # (not ``embed --rebuild``) leaves old-dim rows alongside new-dim ones, and
+    # ``np.asarray`` on a ragged list raises — which the caller swallowed, so a
+    # SINGLE odd-dim row disabled vector search for EVERY query, forever. Keep
+    # the modal (majority) dimension — the current model's output — and skip the
+    # stragglers so vector search stays alive on the rows that match the query.
+    from collections import Counter as _Counter
+
+    dims = _Counter(len(v) for v in vecs)
+    target_dim = dims.most_common(1)[0][0]
+    if len(dims) > 1:
+        skipped = sum(n for d, n in dims.items() if d != target_dim)
+        logger.warning(
+            "vector corpus has mixed embedding dims %s; using %d-dim rows and "
+            "skipping %d row(s) — run `memee embed --rebuild` after a model swap",
+            dict(dims), target_dim, skipped,
+        )
+        keep = [i for i, v in enumerate(vecs) if len(v) == target_dim]
+        vecs = [vecs[i] for i in keep]
+        ids = [ids[i] for i in keep]
+        types = [types[i] for i in keep]
+        maturities = [maturities[i] for i in keep]
     matrix = np.asarray(vecs, dtype=np.float32)
     # Cache row norms too; recomputing them every query was a hidden 80 % of
     # the warm path (~450 ms / 5k memories) until we precomputed once.
@@ -297,8 +323,21 @@ def search_memories(
     user_id: str | None = None,
     return_event_id: bool = False,
     project_id: str | None = None,
+    include_staged: bool = False,
+    brain_id: str | None = None,
+    include_personal: bool = False,
+    max_sensitivity: str | None = None,
+    realms: list[str] | None = None,
+    record_telemetry: bool = True,
 ):
     """Hybrid search: BM25 + vector + tags + confidence.
+
+    ``brain_id`` (Wave 5.3): results are scoped to a single brain namespace.
+    Defaults to the active brain (``MEMEE_BRAIN`` via ``current_brain_id``),
+    so a single-user DB — everything in the ``"default"`` brain — sees no
+    change. Every retriever still *generates* cross-brain candidates; the
+    single stage-4 hydration query (and the fallback) is where the brain
+    filter is applied, mirroring how ``include_staged`` works.
 
     `scope` and `user_id` are honoured when `memee-team` is installed and
     has registered the `visible_memories` plugin hook. In OSS they are
@@ -316,14 +355,47 @@ def search_memories(
     ``mark_event_accepted`` without racing on "latest SearchEvent" lookups
     under concurrent traffic. Default False preserves the historical
     list-returning signature for every other caller.
+
+    ``include_staged`` (v2.4.21, plan 4.4): staged memories are withheld
+    from results by default. Every retriever still *generates* them as
+    candidates — BM25 indexes them, the vector matrix contains them — and
+    the single hydration query at stage 4 is what drops them, so there is
+    exactly one place to reason about. ``memee search --include-staged``
+    flips it for a human reviewing the pen.
+
+    ``include_personal`` / ``max_sensitivity`` (F1 privacy axis): by default a
+    search sees the shared realms only (professional + project); ``personal``
+    memories are withheld unless ``include_personal=True`` or the active
+    brain's policy opts in. ``max_sensitivity`` caps results at a sensitivity
+    level (``None`` = no ceiling, so the owner still sees their own
+    confidential rows; callers feeding a cross-agent surface pass
+    ``"internal"``). ``realms`` overrides the realm allow-list explicitly
+    (e.g. ``[Realm.PERSONAL.value]`` to search only personal); when None it is
+    resolved from the policy. Enforced at the single stage-4 hydration query
+    and the fallback, mirroring the brain / staging filters — every retriever
+    still generates candidates.
+
+    ``record_telemetry`` (default True) gates the ``SearchEvent`` write this
+    call would otherwise make. Internal, machine-driven lookups — the diff
+    review engine (``engine/review.py``) scanning added lines against
+    anti-patterns, potentially dozens of times per Stop hook — are not a
+    user asking a question. Logging them as ordinary searches pollutes
+    hit@k / acceptance / adoption metrics with queries nobody will ever
+    "accept", and the query text is sometimes a raw diff hunk. Callers that
+    are not a genuine agent-initiated search pass ``record_telemetry=False``
+    to skip the write entirely.
     """
     _t0 = time.perf_counter()
-    # Stage 1: BM25 candidate generation. memory_type/maturity filter pushed
-    # into the FTS SQL via JOIN so the filter doesn't silently starve rare
-    # types (old code over-fetched limit*3 candidates without the filter;
-    # rare types could be outranked and vanish after the post-filter).
-    bm25_results = _bm25_search(
-        session, query, memory_type, maturity, limit * 3, filter_in_sql=True
+    from memee.storage.brains import current_brain_id as _current_brain_id
+
+    resolved_brain = brain_id or _current_brain_id()
+
+    # Stage 1: BM25 candidate generation (dialect-aware). memory_type/maturity
+    # filter pushed into the FTS SQL so the filter doesn't silently starve
+    # rare types. Returns an ordered (best-first) list of (memory_id, score);
+    # SQLite resolves rowid→id internally, Postgres returns ids directly.
+    bm25_candidates = _bm25_candidates(
+        session, query, memory_type, maturity, limit * 3
     )
 
     # Stage 2: Vector candidate generation. Cold-start guard: if NO memory
@@ -334,24 +406,15 @@ def search_memories(
         use_vectors and _db_has_any_embeddings(session) and _has_embeddings()
     )
 
-    # Stage 3: Resolve BM25 rowid → memory id (one batched query). We keep
-    # both the normalized BM25 score (for the BM25-only path) and the BM25
-    # rank order (for RRF).
-    rowids = [r[0] for r in bm25_results]
+    # Stage 3: normalized BM25 score (for the BM25-only path) + rank order
+    # (for RRF) keyed by memory id.
     bm25_by_id: dict[str, float] = {}
     bm25_rank: dict[str, int] = {}
-    if rowids:
-        max_bm25 = max((abs(r[1]) for r in bm25_results), default=1.0)
-        rank_by_rowid = {r[0]: r[1] for r in bm25_results}
-        order_by_rowid = {rowid: i for i, (rowid, _) in enumerate(bm25_results)}
-        placeholders = ",".join(str(int(r)) for r in rowids)
-        rows = session.execute(
-            text(f"SELECT id, rowid FROM memories WHERE rowid IN ({placeholders})")
-        ).fetchall()
-        for mid, rowid in rows:
-            rank = rank_by_rowid.get(rowid, 0)
-            bm25_by_id[mid] = (abs(rank) / max_bm25) if max_bm25 > 0 else 0.5
-            bm25_rank[mid] = order_by_rowid.get(rowid, 0)
+    if bm25_candidates:
+        max_bm25 = max((abs(s) for _, s in bm25_candidates), default=1.0) or 1.0
+        for i, (mid, score) in enumerate(bm25_candidates):
+            bm25_by_id[mid] = (abs(score) / max_bm25) if max_bm25 > 0 else 0.5
+            bm25_rank[mid] = i
 
     # Vector retriever runs as a PEER, not a reranker. Old design only
     # scored embeddings of BM25 candidates → memories with strong vector
@@ -395,9 +458,15 @@ def search_memories(
             except TypeError:
                 fb_user = _plugins.call("current_user_id")
         fb = _fallback_search(
-            session, query, tags, memory_type, maturity, limit, user_id=fb_user
+            session, query, tags, memory_type, maturity, limit, user_id=fb_user,
+            include_staged=include_staged, brain_id=resolved_brain,
+            include_personal=include_personal, max_sensitivity=max_sensitivity,
+            realms=realms,
         )
-        fb_event_id = _record_telemetry(session, query, fb, _t0)
+        fb_event_id = (
+            _record_telemetry(session, query, fb, _t0)
+            if record_telemetry else None
+        )
         if return_event_id:
             return fb, fb_event_id
         return fb
@@ -408,6 +477,30 @@ def search_memories(
         memories_q = memories_q.filter(Memory.type == memory_type)
     if maturity:
         memories_q = memories_q.filter(Memory.maturity == maturity)
+    if not include_staged:
+        from memee.storage.staging import active_memories
+
+        memories_q = active_memories(memories_q)
+
+    # Brain scoping (Wave 5.3). Single chokepoint, same as staging.
+    from memee.storage.brains import active_brain
+
+    memories_q = active_brain(memories_q, resolved_brain)
+
+    # F1 privacy axis: realm + sensitivity filter. Same chokepoint as brain /
+    # staging — one place, greppable via ``realm_filter``. No-op until
+    # ``storage.realms`` lands; then personal is withheld by default (unless
+    # ``include_personal`` or the brain policy opts in) and results are capped
+    # at ``max_sensitivity``.
+    from memee.engine.realm_filter import sharing_filters
+
+    for _clause in sharing_filters(
+        session,
+        include_personal=include_personal,
+        max_sensitivity=max_sensitivity,
+        realms=realms,
+    ):
+        memories_q = memories_q.filter(_clause)
 
     # Scope visibility. When a multi-user hook is registered (memee-team),
     # we apply it unconditionally — relying on callers to remember to pass
@@ -482,6 +575,11 @@ def search_memories(
         if intent_mult != 1.0:
             total *= intent_mult
 
+        # A decision a newer one replaced is history: found when nothing else
+        # answers, never ahead of the one that holds.
+        if isinstance(memory.context, dict) and memory.context.get("superseded_by"):
+            total *= SUPERSEDED_FACTOR
+
         # R13 project-aware boost. ``validated_project_ids`` is a JSON
         # array on Memory; check membership at the Python layer to avoid
         # a SQL ``json_each`` per row. The list is typically tiny (≤10).
@@ -529,7 +627,9 @@ def search_memories(
         from memee.engine.reranker import CrossEncoderReranker
 
         rr = CrossEncoderReranker()
-        if rr.is_enabled():
+        # ``use_vectors=False`` is the caller saying "no model loads" (hook
+        # fast path); the cross-encoder is a model load, so it obeys too.
+        if use_vectors and rr.is_enabled():
             results = rr.rerank(query, results)
             ranker_version = "cross_encoder_v1"
     except Exception as e:  # pragma: no cover — never let rerank break search
@@ -551,10 +651,13 @@ def search_memories(
     else:
         final, ranker_version, ranker_model_id = final
 
-    event_id = _record_telemetry(
-        session, query, final, _t0,
-        ranker_version=ranker_version,
-        ranker_model_id=ranker_model_id,
+    event_id = (
+        _record_telemetry(
+            session, query, final, _t0,
+            ranker_version=ranker_version,
+            ranker_model_id=ranker_model_id,
+        )
+        if record_telemetry else None
     )
     if return_event_id:
         return final, event_id
@@ -678,7 +781,7 @@ def embed_all_memories(session: Session, batch_size: int = 100) -> int:
     count = 0
     for memory in memories:
         memory.embedding = embed_memory_text(
-            memory.title, memory.content, memory.tags
+            memory.title, memory.content, memory.tags, gloss=memory.summary
         )
         count += 1
         if count % batch_size == 0:
@@ -752,20 +855,34 @@ def _bm25_search(
         logger.debug(f"BM25 AND search failed for query '{query[:50]}': {e}")
         rows = []
 
-    if rows:
+    if len(rows) >= limit:
         return rows
 
-    # One-shot OR fallback. Only useful when the query has >1 token; for a
-    # single-token query AND and OR are equivalent, so skip the retry.
+    # OR top-up. This used to fire only when AND returned *nothing*, which
+    # made one word-bag row that happens to contain every query term (a
+    # "synthesis of 107 conversations" import blob) the only hit for any
+    # multi-word task — atomic memories matching most of the terms never
+    # surfaced. AND hits keep their rank; OR hits fill the remaining slots.
+    # Only useful when the query has >1 token; for a single-token query AND
+    # and OR are equivalent, so skip the retry.
     fts_or = _sanitize_fts_query(query, operator="OR")
     if not fts_or or fts_or == fts_and:
-        return []
+        return rows
 
     try:
-        return session.execute(fts_sql, {**params, "query": fts_or}).fetchall()
+        or_rows = session.execute(fts_sql, {**params, "query": fts_or}).fetchall()
     except Exception as e:
         logger.debug(f"BM25 OR fallback failed for query '{query[:50]}': {e}")
-        return []
+        return rows
+    seen = {r[0] for r in rows}
+    merged = list(rows)
+    for r in or_rows:
+        if r[0] not in seen:
+            merged.append(r)
+            seen.add(r[0])
+        if len(merged) >= limit:
+            break
+    return merged
 
 
 def _tag_graph_topk(
@@ -852,9 +969,9 @@ def _vector_topk(
     for environments without numpy.
     """
     try:
-        from memee.engine.embeddings import cosine_similarity, embed_text
+        from memee.engine.embeddings import cosine_similarity, embed_query
 
-        query_embedding = embed_text(query)
+        query_embedding = embed_query(query)
         if not query_embedding:
             return {}, {}
 
@@ -875,8 +992,8 @@ def _vector_topk(
                 row_norms = cached["row_norms"]
                 # Compute cosine = (M · q) / (||q|| · ||M_row||) row-wise.
                 # Norms are precomputed at cache-build time; the per-query
-                # cost is dominated by the single 5k×384 matmul (~3-5 ms on
-                # contemporary CPUs).
+                # cost is dominated by the single 5k×N (N = embed_dim) matmul
+                # (~3-5 ms on contemporary CPUs).
                 dots = M @ qv
                 sims = dots / (row_norms * qn)
 
@@ -958,9 +1075,9 @@ def _vector_rerank(
     if not candidate_ids:
         return {}
     try:
-        from memee.engine.embeddings import cosine_similarity, embed_text
+        from memee.engine.embeddings import cosine_similarity, embed_query
 
-        query_embedding = embed_text(query)
+        query_embedding = embed_query(query)
         if not query_embedding:
             return {}
 
@@ -980,8 +1097,9 @@ def _vector_rerank(
             if sim > 0.3:
                 scored[mid] = sim
 
-        # Normalize. all-MiniLM-L6-v2 is L2-normalized at encode time so raw
-        # cosine ∈ [0, 1]; min-max normalization is only useful when there
+        # Normalize. The embedding model L2-normalizes at encode time (and MRL
+        # truncation renormalizes) so raw cosine ∈ [0, 1]; min-max
+        # normalization is only useful when there
         # are ≥3 candidates with a meaningful spread. With 1–2 candidates
         # min == max and the old code collapsed the score to 0 (bug). For
         # tiny pools we keep the raw cosine directly.
@@ -1012,9 +1130,9 @@ def _vector_search(
     main ``search_memories`` path now uses ``_vector_rerank`` over the
     BM25 candidate set."""
     try:
-        from memee.engine.embeddings import cosine_similarity, embed_text
+        from memee.engine.embeddings import cosine_similarity, embed_query
 
-        query_embedding = embed_text(query)
+        query_embedding = embed_query(query)
         if not query_embedding:
             return {}
 
@@ -1059,30 +1177,166 @@ def _rowid_to_id(session: Session, rowid: int) -> str | None:
     return result[0] if result else None
 
 
-def _sanitize_fts_query(query: str, operator: str = "AND") -> str:
-    """Sanitize a query string for FTS5 MATCH.
+def _dialect_name(session: Session) -> str:
+    """Backend dialect for ``session`` — ``"sqlite"`` or ``"postgresql"``.
 
-    Tokens are individually quoted to neutralize FTS5 syntax chars. Joined
-    with ``operator`` (AND by default — tighter precision; OR is reserved
-    for the fallback retry when AND returns no rows).
+    Defaults to ``"sqlite"`` if the bind can't be introspected (detached
+    session in a unit test), which keeps the historical code path.
+    """
+    try:
+        return session.get_bind().dialect.name
+    except Exception:
+        return "sqlite"
 
-    Returns an empty string if every token was stripped by sanitization, so
-    callers can short-circuit instead of passing the raw query through FTS5
-    (which would raise a syntax error and return []).
+
+def _fts_terms(query: str, dialect: str = "sqlite") -> list[str]:
+    """Split ``query`` into sanitized FTS tokens for ``dialect``.
+
+    SQLite strips only the FTS5 syntax chars (``"()*``); Postgres additionally
+    strips ``tsquery`` operators (``&|!:``) so a stray metacharacter can't turn
+    into a syntax error. Empty tokens are dropped.
+    """
+    if dialect == "postgresql":
+        pattern = r"""["\(\)\*:&|!<>']"""
+    else:
+        pattern = r'["\(\)\*]'
+    out: list[str] = []
+    for token in query.split():
+        clean = re.sub(pattern, "", token)
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _fts_query(dialect: str, terms: list[str], operator: str = "AND") -> str:
+    """Render sanitized ``terms`` into the match expression for ``dialect``.
+
+    The thin per-dialect FTS seam (Wave 5.2). Returns ``""`` when there are no
+    terms so callers can short-circuit instead of feeding an empty/raw string
+    to the engine:
+
+      * SQLite FTS5 — each term double-quoted, joined by ``AND`` / ``OR``
+        (``'"a" AND "b"'``); fed to ``memories_fts MATCH``.
+      * Postgres ``to_tsquery`` — terms joined by ``&`` / ``|``
+        (``'a & b'``); fed to ``to_tsquery('english', …)``.
     """
     op = operator.upper()
     if op not in {"AND", "OR"}:
         op = "AND"
-
-    tokens = query.split()
-    safe_tokens = []
-    for token in tokens:
-        clean = re.sub(r'["\(\)\*]', "", token)
-        if clean:
-            safe_tokens.append(f'"{clean}"')
-    if not safe_tokens:
+    if not terms:
         return ""
-    return f" {op} ".join(safe_tokens)
+    if dialect == "postgresql":
+        joiner = " & " if op == "AND" else " | "
+        return joiner.join(terms)
+    return f" {op} ".join(f'"{t}"' for t in terms)
+
+
+def _sanitize_fts_query(query: str, operator: str = "AND") -> str:
+    """Sanitize a query string for SQLite FTS5 MATCH.
+
+    Thin wrapper over the dialect-aware seam (``_fts_terms`` + ``_fts_query``)
+    kept for the SQLite BM25 path and its existing callers/tests. Returns an
+    empty string if every token was stripped, so callers can short-circuit
+    instead of passing the raw query through FTS5 (which would raise a syntax
+    error and return []).
+    """
+    return _fts_query("sqlite", _fts_terms(query, "sqlite"), operator)
+
+
+def _bm25_candidates(
+    session: Session,
+    query: str,
+    memory_type: str | None,
+    maturity: str | None,
+    limit: int,
+) -> list[tuple[str, float]]:
+    """Dialect-aware BM25 candidate generation.
+
+    Returns an ordered (best-first) list of ``(memory_id, score)``. The two
+    backends differ only here: SQLite goes through the FTS5 ``memories_fts``
+    virtual table (rowid-keyed, resolved back to ``id`` preserving rank
+    order); Postgres queries ``ts_rank`` over the ``search_vector`` column
+    directly (id-keyed already). Everything downstream in ``search_memories``
+    (RRF fusion, boosts, rerank) is dialect-agnostic.
+    """
+    if _dialect_name(session) == "postgresql":
+        return _bm25_search_pg(session, query, memory_type, maturity, limit)
+
+    rows = _bm25_search(
+        session, query, memory_type, maturity, limit, filter_in_sql=True
+    )
+    if not rows:
+        return []
+    rowids = [r[0] for r in rows]
+    placeholders = ",".join(str(int(r)) for r in rowids)
+    id_by_rowid: dict[int, str] = {}
+    for mid, rowid in session.execute(
+        text(f"SELECT id, rowid FROM memories WHERE rowid IN ({placeholders})")
+    ).fetchall():
+        id_by_rowid[rowid] = mid
+    out: list[tuple[str, float]] = []
+    for rowid, rank in rows:
+        mid = id_by_rowid.get(rowid)
+        if mid is not None:
+            out.append((mid, abs(rank)))
+    return out
+
+
+def _bm25_search_pg(
+    session: Session,
+    query: str,
+    memory_type: str | None,
+    maturity: str | None,
+    limit: int,
+) -> list[tuple[str, float]]:
+    """Postgres FTS candidate generation over ``memories.search_vector``.
+
+    AND-by-default for precision (``a & b``), falling back once to OR
+    (``a | b``) when AND returns nothing — mirrors the SQLite BM25 path.
+    ``ts_rank`` is naturally higher-is-better, so ``ORDER BY rank DESC``; the
+    caller normalises the returned scores into the same 0-1 band the SQLite
+    path uses, and RRF fuses on rank position (scale-invariant) regardless.
+    """
+    terms = _fts_terms(query, "postgresql")
+    if not terms:
+        return []
+    tsq_and = _fts_query("postgresql", terms, "AND")
+    rows = _run_pg_fts(session, tsq_and, memory_type, maturity, limit)
+    if rows:
+        return rows
+    tsq_or = _fts_query("postgresql", terms, "OR")
+    if tsq_or == tsq_and:
+        return []
+    return _run_pg_fts(session, tsq_or, memory_type, maturity, limit)
+
+
+def _run_pg_fts(
+    session: Session,
+    tsquery: str,
+    memory_type: str | None,
+    maturity: str | None,
+    limit: int,
+) -> list[tuple[str, float]]:
+    """Execute one ``to_tsquery`` search; return ``[(id, ts_rank)]`` best-first."""
+    conds = ["m.search_vector @@ to_tsquery('english', :q)"]
+    params: dict = {"q": tsquery, "limit": limit}
+    if memory_type is not None:
+        conds.append("m.type = :mtype")
+        params["mtype"] = memory_type
+    if maturity is not None:
+        conds.append("m.maturity = :maturity")
+        params["maturity"] = maturity
+    where = " AND ".join(conds)
+    sql = text(
+        f"SELECT m.id, ts_rank(m.search_vector, to_tsquery('english', :q)) AS rank "
+        f"FROM memories m WHERE {where} ORDER BY rank DESC LIMIT :limit"
+    )
+    try:
+        rows = session.execute(sql, params).fetchall()
+    except Exception as e:  # pragma: no cover — logged, empty on any PG hiccup
+        logger.debug("PG FTS search failed: %s", e)
+        return []
+    return [(mid, float(rank)) for mid, rank in rows]
 
 
 def _title_phrase_match(query: str, title: str | None) -> bool:
@@ -1195,6 +1449,11 @@ def _fallback_search(
     maturity: str | None,
     limit: int,
     user_id: str | None = None,
+    include_staged: bool = False,
+    brain_id: str | None = None,
+    include_personal: bool = False,
+    max_sensitivity: str | None = None,
+    realms: list[str] | None = None,
 ) -> list[dict]:
     """LIKE-based fallback when both FTS5 and vector return nothing.
 
@@ -1210,6 +1469,25 @@ def _fallback_search(
         q = q.filter(Memory.type == memory_type)
     if maturity:
         q = q.filter(Memory.maturity == maturity)
+    if not include_staged:
+        from memee.storage.staging import active_memories
+
+        q = active_memories(q)
+
+    from memee.storage.brains import active_brain
+
+    q = active_brain(q, brain_id)
+
+    # F1 privacy axis — same filter the main hydration path applies.
+    from memee.engine.realm_filter import sharing_filters
+
+    for _clause in sharing_filters(
+        session,
+        include_personal=include_personal,
+        max_sensitivity=max_sensitivity,
+        realms=realms,
+    ):
+        q = q.filter(_clause)
 
     from memee import plugins as _plugins
     q = _plugins.apply_visibility(session, q, user_id=user_id)

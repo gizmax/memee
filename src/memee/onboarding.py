@@ -456,9 +456,11 @@ def _format_onboarding_notice_inner(project_path: str | None) -> str | None:
 
     # ── Open a session for live queries. Any DB error → no notice.
     try:
-        from memee.storage.database import get_engine, get_session, init_db
+        from memee.storage.database import get_engine, get_session, init_db_fast
 
-        engine = init_db(get_engine())
+        # Runs inside the brief hook: skip the bootstrap when the schema
+        # stamp says the DB is current (storage.database.init_db_fast).
+        engine = init_db_fast(get_engine())
         session = get_session(engine)
     except Exception:
         return None

@@ -114,3 +114,26 @@ def test_dep_manifest_sqlite_includes_version():
     # SQLite is bundled with Python; the version is always reportable.
     assert isinstance(m["sqlite"].get("version"), str)
     assert m["sqlite"]["version"]  # non-empty
+
+
+def test_configure_tool_leaves_invalid_json_in_place(tmp_path, monkeypatch):
+    """A hand-edited settings.json with invalid JSON (trailing comma, comment)
+    must be left EXACTLY where the tool expects it — the old code moved it aside
+    and the wizard aborted, leaving the tool with no config (loop iter 7)."""
+    import pytest
+
+    from memee import doctor
+
+    cfg = tmp_path / "settings.json"
+    original = '{\n  "hooks": {},  // a hand comment\n  "trailing": 1,\n}\n'
+    cfg.write_text(original, encoding="utf-8")
+
+    tool_def = next(t for t in doctor.AI_TOOLS if t["id"] == "claude_code")
+    monkeypatch.setitem(tool_def, "config_path", cfg)
+
+    with pytest.raises(RuntimeError):
+        doctor.configure_tool("claude_code")
+
+    # Non-destructive: the original file is still there, untouched.
+    assert cfg.exists(), "configure_tool moved the user's config away"
+    assert cfg.read_text(encoding="utf-8") == original

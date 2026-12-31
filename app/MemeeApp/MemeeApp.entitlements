@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Memee.app is NOT App-Sandboxed. It launches the `memee api` binary as a
+	  child process (Backend.swift → Process) and that binary lives outside the
+	  app bundle (pipx / homebrew / PATH). App Sandbox forbids spawning arbitrary
+	  executables outside the container, so we ship a Developer-ID (non-MAS) build
+	  with the hardened runtime instead of a sandboxed one. See PACKAGING.md.
+	-->
+
+	<!-- Outbound network: the app talks to the local `memee api` over loopback
+	     (http://127.0.0.1:7878) via URLSession, which needs network.client. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+
+	<!-- Hardened runtime: allow child processes to inherit our (unsigned in the
+	     ad-hoc case) execution context. Not needed for ad-hoc local runs, but
+	     harmless and useful once the hardened runtime is enabled for notarization.
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+	-->
+</dict>
+</plist>

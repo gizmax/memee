@@ -1,0 +1,26 @@
+# .memee pack manifest — starter v0.1.0
+# Format spec: see docs/pack-format.md
+
+name = "starter"
+version = "0.1.0"
+title = "Starter — get more out of Claude and ChatGPT"
+description = """
+General-purpose memories for anyone who lives in the Claude or ChatGPT app — no coding required. How to give good instructions, set the format you want, pick the right model, correct answers efficiently, and save your standing preferences.
+"""
+author = "Memee maintainers <info@memee.eu>"
+homepage = "https://memee.eu/packs/starter"
+license = "MIT"
+created = "2026-08-29"
+confidence_cap = 0.6
+stack = ["prompting", "basics", "everyday"]
+
+[counts]
+memories = 12
+patterns = 8
+anti_patterns = 1
+decisions = 1
+lessons = 2
+
+[[provenance]]
+kind = "seed"
+note = "Hand-curated by Memee maintainers as the v2.4.19 non-technical starter corpus."

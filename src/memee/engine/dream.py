@@ -32,6 +32,66 @@ from memee.storage.models import (
     MemoryType,
     utcnow,
 )
+# v2.4.21 staging (plan 4.4): every pass in this module reads the corpus
+# to change it — connect, infer, fold, promote. Staged rows are drafts
+# nobody has approved, so they take part in none of it.
+from memee.storage.brains import active_brain
+from memee.storage.staging import active_memories
+
+
+def _own(query):
+    """Without copies of team notes: a pass that rewrites or folds text must
+    leave those alone (``memee.team``)."""
+    return _scoped(query).filter((Memory.scope.is_(None)) | (Memory.scope != "team"))
+
+
+def _scoped(query):
+    """Every dream candidate pool: the active brain's circulating rows only.
+
+    dream's passes build cross-memory connections and propose promotions;
+    without the brain filter they spanned namespaces (edges crossing the
+    boundary storage.brains promises to enforce). Wraps the staging filter
+    so a staged draft is still excluded everywhere too.
+    """
+    return active_brain(active_memories(query))
+
+
+# Maintenance markers written BY dream/lifecycle onto a memory's tag list — they
+# describe the memory's housekeeping state, not its subject. They must not count
+# as shared subject-tags when auto_connect builds the graph, or two unrelated
+# weak memories both flagged ``needs-review`` would get a spurious edge (and
+# dream would stop being idempotent — the flag appears on run 1 and forges the
+# edge on run 2).
+_MAINTENANCE_TAGS = frozenset({"needs-review", "ineffective-warning"})
+
+
+def _semantic_tags(memory) -> set:
+    """A memory's subject tags: lowercased, minus housekeeping/provenance markers.
+
+    Two fixes bundled into one helper because they're the same bug:
+      * case folding — a raw-case comparison (``"Godot"`` vs ``"godot"``)
+        silently missed real overlap between two tag lists that describe the
+        same subject in different case, the same class of miss that let a
+        genuine cross-language duplicate pair through the semantic dedup
+        pass's tag gate (see ``_semantic_dedup_pass``);
+      * ``engine.propagation.topical_tags`` — import/decompose bookkeeping
+        tags (``import``, ``claude``, ``project:<name>``, …) aren't a
+        subject either, and without filtering them a "shared tag" could be
+        nothing but shared provenance (two unrelated import-derived rows
+        both tagged ``import`` and ``claude``).
+    """
+    from memee.engine.propagation import topical_tags
+
+    return topical_tags(memory.tags) - _MAINTENANCE_TAGS
+
+
+def _same_realm(m1, m2) -> bool:
+    """Two memories share a realm. dream must not build edges across the
+    professional/personal/project boundary: the professional realm is the one
+    that propagates cross-project, and a cross-realm edge lets a personal memory
+    lift a professional memory's confidence (and be reached via graph traversal)."""
+    return (m1.realm or "professional") == (m2.realm or "professional")
+
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +132,7 @@ _DEPENDS_CUES = re.compile(
 # the same thing. Letta issue #3116 and Mem0 audit #4573 both flag this
 # exact failure mode (808 entries asserting the same preference).
 #
-# Memee already stores 384-dim embeddings for every memory; comparing
+# Memee already stores 256-dim embeddings (config-driven) for every memory; comparing
 # them is the obvious second pass. We run it in dream rather than at
 # write time so the write path stays cheap (no on-the-fly encode) and
 # the merge has access to confidence/maturity stats that only stabilise
@@ -272,7 +332,7 @@ def run_dream_cycle(
         "connections_created": 0,
         "contradictions_found": 0,
         "contradictions_purged": 0,
-        "confidence_boosts": 0,
+        "well_connected": 0,
         "promotions_proposed": 0,
         "promotions_applied": 0,
         "meta_patterns": [],
@@ -303,7 +363,12 @@ def run_dream_cycle(
     # Phase 0: Auto-propagate patterns to matching projects
     from memee.engine.propagation import run_propagation_cycle
 
-    prop_stats = run_propagation_cycle(session, confidence_threshold=0.50, max_propagations=500)
+    # commit=False: the whole dream cycle is one transaction (BEGIN EXCLUSIVE
+    # above). Propagation's own commit would end it early and leave a half-
+    # consolidated DB if a later pass raises.
+    prop_stats = run_propagation_cycle(
+        session, confidence_threshold=0.50, max_propagations=500, commit=False,
+    )
     stats["propagated_links"] = prop_stats["total_new_links"]
 
     # Phase 1: Auto-connect related memories
@@ -322,6 +387,17 @@ def run_dream_cycle(
     stats["supersessions_inferred"] = supers_stats["created"]
     stats["digest"].extend(supers_stats["digest"])
 
+    # Phase 1d-pre: backfill embeddings for any circulating memory that
+    # doesn't have one yet. ``_semantic_dedup_pass`` (below) can only compare
+    # rows the embedded corpus matrix actually includes, and nothing embeds a
+    # memory at write time by default (the write path stays cheap — see that
+    # pass's own docstring) — so a store that has never run ``memee embed``
+    # has an empty matrix and the pass silently finds nothing, no matter how
+    # many real duplicates exist. Brain-scoped (mirrors every other dream
+    # pass); best-effort, never fails the cycle.
+    backfill_stats = _backfill_embeddings(session)
+    stats["embeddings_backfilled"] = backfill_stats["embedded"]
+
     # Phase 1d (v2.2.4): Fold semantic duplicates that the write-time
     # lexical dedup missed. Runs AFTER supersessions so a "B replaces A"
     # relationship is on the graph before we'd otherwise quietly merge
@@ -332,6 +408,19 @@ def run_dream_cycle(
     stats["semantic_duplicates_merged"] = semdup_stats["merged"]
     stats["digest"].extend(semdup_stats["digest"])
 
+    # Phase 1d2 (LLM dedup judge): the fixed-threshold pass above only merges
+    # pairs at or above ``SEMANTIC_DEDUP_THRESHOLD_DEFAULT`` (0.92) — real
+    # duplicates below that (a genuine cross-language paraphrase) are left
+    # alone on purpose, because lowering the fixed threshold also pulls in
+    # unrelated pairs (see engine.dedup_judge's module docstring for the
+    # measured example). Off by default (``MEMEE_DREAM_LLM=1``, same switch
+    # the decompose LLM pass uses) — dream must never depend on a model
+    # being up, and this asks an external process on every enabled run.
+    llmdup_stats = _llm_dedup_pass(session)
+    stats["llm_duplicates_merged"] = llmdup_stats["merged"]
+    stats["llm_duplicates_judged"] = llmdup_stats["judged"]
+    stats["digest"].extend(llmdup_stats["digest"])
+
     # Phase 2: Find contradictions
     contradictions = _find_contradictions(session)
     stats["contradictions_found"] = len(contradictions)
@@ -340,9 +429,22 @@ def run_dream_cycle(
         for c in contradictions
     )
 
-    # Phase 3: Boost well-connected memories
-    boost_count = _boost_connected_memories(session)
-    stats["confidence_boosts"] = boost_count
+    # Phase 2b: a flagged memory whose ``contradicts`` counterparty is
+    # validated/canon has lost - fractional behavioural beta, once per pair.
+    # Part of this cycle's transaction (commit=False).
+    try:
+        from memee.engine.behavioral import record_conflict_losses
+
+        stats["conflict_losers"] = record_conflict_losses(
+            session, commit=False
+        )["losers"]
+    except Exception as e:  # pragma: no cover - a pass, never the cycle
+        logger.debug("dream: conflict-loss pass failed: %s", e)
+
+    # Phase 3: Count well-connected memories (informational — no longer
+    # mutates confidence; see _count_well_connected_memories docstring)
+    well_connected_count = _count_well_connected_memories(session)
+    stats["well_connected"] = well_connected_count
 
     # Phase 4: Propose and apply promotions
     promo_stats = _propose_promotions(session)
@@ -353,11 +455,268 @@ def run_dream_cycle(
     meta = _extract_meta_patterns(session)
     stats["meta_patterns"] = meta
 
+    # Phase 5b (plan 4.x — Recuris failure-driven revision): a lesson whose
+    # application keeps failing is rewritten and degraded, not merely
+    # confidence-penalised. Runs before aging so aging still sees the demotion.
+    revision_stats = _failure_driven_revision(session)
+    stats["failure_revised"] = revision_stats["revised"]
+    stats["digest"].extend(revision_stats["digest"])
+
+    # Phase 5c (plan 4.5 — size discipline): split a memory that has grown
+    # past MEMEE_MAX_CONTENT_BYTES into part_of children on heading
+    # boundaries, keeping the parent as a navigable index.
+    split_stats = _split_oversized_memories(session)
+    stats["memories_split"] = split_stats["split"]
+    stats["digest"].extend(split_stats["digest"])
+
+    # Phase 5c' (decompose): a "consolidated" import blob is a word-bag that
+    # matches every query; break it into atomic children (one decision / fact
+    # / lesson per bullet) and leave the parent as an index. Heuristic only in
+    # the nightly run unless MEMEE_DREAM_LLM=1 — dream must never block on a
+    # model being up. Brain-scoped, SAVEPOINT per blob, no commit of its own.
+    decomp_stats = _decompose_consolidated(session)
+    stats["memories_decomposed"] = decomp_stats["decomposed"]
+    stats["decomposed_children"] = decomp_stats["children"]
+    stats["digest"].extend(decomp_stats["digest"])
+
+    # Phase 5d (quality refinement): recompute the heuristic quality for every
+    # active memory (honest scores for search + app) and keep the review flag in
+    # sync — so a fresh import and the drift of normal work both stay honest.
+    refine_stats = _refine_quality(session)
+    stats["quality_rescored"] = refine_stats["rescored"]
+    stats["quality_flagged"] = refine_stats["flagged"]
+    stats["quality_unflagged"] = refine_stats["unflagged"]
+    stats["digest"].extend(refine_stats["digest"])
+
+    # Phase 5e (usage decay): a memory that keeps being SURFACED but PASSED OVER
+    # (the agent accepted a different result) drifts confidence down — the
+    # down-side of the usage→confidence loop, so ignored memories fade instead
+    # of cluttering every briefing.
+    decay_stats = _decay_passed_over(session)
+    stats["usage_decayed"] = decay_stats["decayed"]
+    stats["digest"].extend(decay_stats["digest"])
+
+    # Phase 5f (chronically ineffective warnings): an anti-pattern that the
+    # post-task review keeps reporting as violated while the work succeeds,
+    # and that has never once caused a mistake, is noise until proven
+    # otherwise. Demote it once and flag it for review; never delete.
+    ineff_stats = _flag_ineffective_warnings(session)
+    stats["warnings_flagged_ineffective"] = ineff_stats["flagged"]
+    stats["warnings_unflagged_ineffective"] = ineff_stats["unflagged"]
+    stats["digest"].extend(ineff_stats["digest"])
+
     # Phase 6: Run aging cycle
     aging_stats = run_aging_cycle(session)
 
     session.commit()
     stats["aging"] = aging_stats
+
+    # Phase 7: drain the session-LLM queue (``memee learn --drain``). The
+    # SessionEnd hook only enqueues; without a scheduled drain nothing would
+    # ever be extracted. Opt-in by configuration: it runs only when an
+    # endpoint is set explicitly (``MEMEE_SESSION_LLM_BASE_URL``), so a
+    # default install never reaches for a network. Everything it writes
+    # lands in the staging pen; an unreachable endpoint leaves jobs queued
+    # with backoff. Never fails the cycle. Same path as the LaunchAgent
+    # worker: queue check first (empty queue = no request), one probe, then
+    # the drain pinned to the live endpoint; a down endpoint burns no
+    # ``attempts``.
+    stats["session_lessons_staged"] = 0
+    stats["session_llm_endpoint_down"] = False
+    try:
+        from memee.config import settings as _settings
+
+        if _settings.session_llm_base_url:
+            from memee.engine import session_llm as _session_llm
+
+            limit = int(os.environ.get("MEMEE_DREAM_DRAIN_LIMIT", "50") or 50)
+            drain_report = _session_llm.drain_if_alive(
+                session, limit=limit, agent="dream",
+            )
+            stats["session_lessons_staged"] = int(
+                drain_report.get("items_staged", 0)
+            )
+            stats["session_llm_endpoint_down"] = bool(
+                drain_report.get("endpoint_down")
+            )
+    except Exception:
+        session.rollback()
+
+    # Phase 7c: scope labels for memories recorded before intake labelled
+    # them (``engine/scope_label``): project detail vs general knowledge, a
+    # capped batch per night on whichever endpoint is alive.
+    stats["scope_labelled"] = 0
+    try:
+        from memee.config import settings as _settings
+        from memee.engine import scope_label as _scope_label
+
+        if _settings.session_llm_base_url and _scope_label.dream_enabled():
+            stats["scope_labelled"] = int(
+                _scope_label.label_if_alive(session).get("labelled", 0)
+            )
+    except Exception:
+        session.rollback()
+
+    # Phase 7d: consolidation (``engine/consolidate``): a cluster of variants
+    # of one rule becomes one rule; the variants leave the briefing and stay
+    # searchable. A few clusters per night on whichever endpoint is alive.
+    stats["rules_consolidated"] = 0
+    stats["variants_folded"] = 0
+    try:
+        from memee.config import settings as _settings
+        from memee.engine import consolidate as _consolidate
+
+        if _settings.session_llm_base_url and _consolidate.dream_enabled():
+            _res = _consolidate.consolidate_if_alive(session)
+            stats["rules_consolidated"] = int(_res.get("rules", 0))
+            stats["variants_folded"] = int(_res.get("folded", 0))
+            for _t in _res.get("titles", []):
+                stats["digest"].append(f"CONSOLIDATED: variants folded into '{_t}'")
+    except Exception:
+        session.rollback()
+
+    # Phase 7e: decisions a newer one seems to have replaced. Only asked about
+    # (the interview's question), never retired on a model's word.
+    # Phase 7f: glosses in the user's other language, for search.
+    # Phase 7g: notes a newer one changed get the correction attached.
+    stats["decisions_questioned"] = 0
+    stats["glosses_written"] = 0
+    stats["notes_outdated"] = 0
+    try:
+        from memee.config import settings as _settings
+
+        if _settings.session_llm_base_url:
+            from memee.engine import currency as _currency
+            from memee.engine import gloss as _gloss
+            from memee.engine import supersede as _supersede
+
+            stats["decisions_questioned"] = _supersede.dream_pass(session)
+            stats["glosses_written"] = _gloss.dream_pass(session)
+            stats["notes_outdated"] = _currency.dream_pass(session)
+    except Exception:
+        session.rollback()
+
+    # Phase 7h: last month's report, once (``memee proof``).
+    try:
+        from memee.engine import proof as _proof
+
+        if written := _proof.monthly(session):
+            stats["digest"].append(f"monthly report: {written}")
+    except Exception:
+        session.rollback()
+
+    # Phase 8: staging auto-promotion (``memee stage auto``). The drain above
+    # (and the regex miner) only ever write to the staging pen; with nobody
+    # reviewing it, 398 extracted lessons sat unseen for a month. Rows that
+    # waited long enough, score well, are not conflicted/sensitive/duplicate
+    # and are not junk enter circulation as hypotheses; duplicates fold into
+    # what already exists. ``MEMEE_STAGE_AUTO=0`` turns it off;
+    # ``MEMEE_STAGE_AUTO_DROP_STALE=1`` also lets it delete junk and
+    # 60-day-old rows that never qualified (default: keep them).
+    stats["staged_promoted"] = 0
+    stats["staged_merged"] = 0
+    stats["staged_dropped"] = 0
+    stats["staged_embedded"] = 0
+    stats["staged_needs_human"] = 0
+    try:
+        from memee.engine import stage_auto
+
+        if stage_auto.auto_enabled():
+            # Phase 7b: give staged rows a vector first (status unchanged),
+            # so auto_stage's semantic duplicate checks — against circulation
+            # and inside the pen — can see them at all.
+            stats["staged_embedded"] = _backfill_embeddings(
+                session, staged=True,
+            )["embedded"]
+            auto_report = stage_auto.auto_stage(
+                session, apply=True, drop_stale=stage_auto.drop_stale_default(),
+            )
+            stats["staged_promoted"] = auto_report["promoted"]
+            stats["staged_merged"] = auto_report["merged"]
+            stats["staged_dropped"] = auto_report["dropped"]
+            stats["staged_needs_human"] = auto_report.get("needs_human", 0)
+            if auto_report["promoted"] or auto_report["merged"]:
+                stats["digest"].append(
+                    f"staging: {auto_report['promoted']} promoted, "
+                    f"{auto_report['merged']} merged into existing"
+                )
+    except Exception:
+        session.rollback()
+
+    # Phase 9: context hygiene. Handoffs grow back every day (132 open after a
+    # manual prune); thread consolidation + age-out used to be a manual
+    # ``memee context prune --apply``. Same code, same audit events, every
+    # night. ``MEMEE_DREAM_CONTEXT_PRUNE=0`` disables;
+    # ``MEMEE_CONTEXT_MAX_AGE_DAYS`` sets the age-out horizon.
+    stats["contexts_superseded"] = 0
+    stats["contexts_aged_out"] = 0
+    try:
+        if os.environ.get("MEMEE_DREAM_CONTEXT_PRUNE", "1").strip().lower() not in (
+            "0", "false", "no", "off",
+        ):
+            from memee.engine.context_store import (
+                _default_max_age_days,
+                prune_contexts,
+            )
+
+            prune = prune_contexts(
+                session, older_than_days=_default_max_age_days(), dry_run=False,
+            )
+            stats["contexts_superseded"] = prune["superseded"]
+            stats["contexts_aged_out"] = prune["aged_out"]
+            if prune["superseded"] or prune["aged_out"]:
+                stats["digest"].append(
+                    f"contexts: {prune['superseded']} superseded, "
+                    f"{prune['aged_out']} aged out"
+                )
+    except Exception:
+        session.rollback()
+
+    # Phase 10: the proactive features that used to run only on request.
+    # ``insight_events`` / ``interview_questions`` stayed empty for the life of
+    # a real brain because ``memee insight`` / ``memee interview`` were pull-
+    # only. Dream now (a) mints the day's interview question, (b) computes the
+    # insight brief, persists it and writes the morning digest, and (c) once a
+    # week asks the local model to *propose* profile facts into the staging
+    # pen. SessionStart surfaces the result; per-prompt briefs never do. Every
+    # step is switchable (``MEMEE_DREAM_INSIGHT`` / ``MEMEE_DREAM_INTERVIEW`` /
+    # ``MEMEE_PROFILE_SYNTH`` = 0), needs no model to be useful, and never
+    # fails the cycle. See ``engine/proactive.py`` and ``engine/profile_synth.py``.
+    stats["insight_items"] = 0
+    stats["insight_narrative"] = False
+    stats["insight_digest"] = None
+    stats["interview_question"] = None
+    stats["profile_synth"] = "skipped"
+    stats["profile_proposals_staged"] = 0
+    try:
+        from memee.engine import proactive
+
+        question = proactive.run_interview_pass(session)
+        if question:
+            stats["interview_question"] = question.get("key")
+        insight_stats = proactive.run_insight_pass(session, question=question)
+        stats["insight_items"] = insight_stats.get("items", 0)
+        stats["insight_narrative"] = insight_stats.get("narrative", False)
+        stats["insight_digest"] = insight_stats.get("digest")
+        if stats["insight_items"]:
+            stats["digest"].append(
+                f"insight: {stats['insight_items']} item(s) in today's digest"
+            )
+    except Exception:
+        session.rollback()
+
+    try:
+        from memee.engine import profile_synth
+
+        synth = profile_synth.run_profile_synthesis(session)
+        stats["profile_synth"] = synth["status"]
+        stats["profile_proposals_staged"] = synth["staged"]
+        if synth["staged"]:
+            stats["digest"].append(
+                f"profile: {synth['staged']} proposal(s) staged for review"
+            )
+    except Exception:
+        session.rollback()
     return stats
 
 
@@ -375,14 +734,14 @@ def _auto_connect(
     stats = {"created": 0}
     tag_index: dict[str, list[Memory]] = defaultdict(list)
 
-    all_memories = (
-        session.query(Memory)
-        .filter(Memory.maturity != MaturityLevel.DEPRECATED.value)
-        .all()
-    )
+    all_memories = _scoped(
+        session.query(Memory).filter(
+            Memory.maturity != MaturityLevel.DEPRECATED.value
+        )
+    ).all()
 
     for m in all_memories:
-        for tag in (m.tags or []):
+        for tag in _semantic_tags(m):
             tag_index[tag].append(m)
 
     # Find existing connections to avoid duplicates
@@ -400,7 +759,9 @@ def _auto_connect(
                 if pair in seen or pair in existing:
                     continue
 
-                shared_tags = set(m1.tags or []) & set(m2.tags or [])
+                if not _same_realm(m1, m2):
+                    continue  # never bridge realms (privacy boundary)
+                shared_tags = _semantic_tags(m1) & _semantic_tags(m2)
                 if len(shared_tags) >= 2:
                     # Determine relationship type (semantic gate on
                     # contradicts; see _infer_relationship for the
@@ -459,14 +820,12 @@ def _infer_dependencies(session: Session) -> dict:
     stats = {"created": 0, "digest": []}
     # Only work over non-deprecated memories with enough confidence to be
     # worth depending on.
-    candidates = (
-        session.query(Memory)
-        .filter(
+    candidates = _scoped(
+        session.query(Memory).filter(
             Memory.maturity != MaturityLevel.DEPRECATED.value,
             Memory.confidence_score >= GRAPH_DEPENDS_MIN_CONFIDENCE,
         )
-        .all()
-    )
+    ).all()
     if len(candidates) < 2:
         return stats
 
@@ -591,9 +950,8 @@ def _infer_supersessions(session: Session) -> dict:
         MaturityLevel.CANON.value: 3,
     }
 
-    candidates = (
-        session.query(Memory)
-        .filter(
+    candidates = _scoped(
+        session.query(Memory).filter(
             Memory.maturity.in_(
                 [
                     MaturityLevel.TESTED.value,
@@ -602,8 +960,7 @@ def _infer_supersessions(session: Session) -> dict:
                 ]
             ),
         )
-        .all()
-    )
+    ).all()
     if len(candidates) < 2:
         return stats
 
@@ -723,13 +1080,96 @@ def _infer_relationship(
     return "related_to"
 
 
+# Bound the per-cycle embedding backfill so a store that has accumulated a
+# large un-embedded backlog (e.g. a big historical import that ran before
+# ``memee embed`` was ever invoked) doesn't turn one nightly dream run into a
+# multi-hour encode job. Env-tunable; the remainder backfills on subsequent
+# nightly cycles, same pattern as ``SEMANTIC_DEDUP_MAX_MERGES_PER_CYCLE``.
+EMBED_BACKFILL_MAX_PER_CYCLE_DEFAULT = 500
+
+
+def _embed_backfill_max() -> int:
+    raw = os.environ.get("MEMEE_EMBED_BACKFILL_MAX")
+    if raw is None:
+        return EMBED_BACKFILL_MAX_PER_CYCLE_DEFAULT
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return EMBED_BACKFILL_MAX_PER_CYCLE_DEFAULT
+    return val if val >= 0 else EMBED_BACKFILL_MAX_PER_CYCLE_DEFAULT
+
+
+def _backfill_embeddings(session: Session, *, staged: bool = False) -> dict:
+    """Embed un-embedded memories in the active brain (bounded).
+
+    Best-effort: an unavailable embedding model (no sentence-transformers, no
+    network on a cold HF cache) makes ``embed_memory_text`` return ``[]`` for
+    everything, which this simply skips — it never raises and never blocks
+    the rest of the dream cycle. Brain-scoped like every other pass in this
+    module; a foreign-brain row is never embedded here.
+
+    ``staged=False`` (phase 1c): circulating rows only, via ``_scoped``.
+    ``staged=True`` (phase 7b, right before ``auto_stage``): rows in the
+    staging pen. Only the vector is written — status stays ``staged``, and
+    the row still takes part in no other pass — but without it
+    ``stage_auto``'s semantic duplicate check could never fire for a staged
+    row, and near-identical lessons entered circulation one copy at a time.
+    Same ``MEMEE_EMBED_BACKFILL_MAX`` cap, counted separately.
+    """
+    stats = {"embedded": 0}
+    try:
+        from memee.engine.embeddings import embed_memory_text
+    except Exception:  # pragma: no cover — defensive, mirrors embeddings.py's own fallback
+        return stats
+
+    cap = _embed_backfill_max()
+    if cap <= 0:
+        return stats
+
+    base = session.query(Memory).filter(
+        Memory.embedding.is_(None),
+        Memory.maturity != MaturityLevel.DEPRECATED.value,
+    )
+    if staged:
+        from memee.storage.staging import staged_memories
+
+        scoped = active_brain(staged_memories(base))
+    else:
+        scoped = _scoped(base)
+    rows = (
+        scoped
+        .order_by(Memory.created_at.desc())
+        .limit(cap)
+        .all()
+    )
+    for m in rows:
+        try:
+            vec = embed_memory_text(m.title, m.content, m.tags, gloss=m.summary)
+        except Exception as e:  # pragma: no cover — a broken encode must not sink dream
+            logger.debug("dream: embed backfill failed for %s: %s", m.id, e)
+            continue
+        if not vec:
+            # Model unavailable this cycle — stop early rather than retry
+            # every remaining row for the same failure.
+            break
+        m.embedding = vec
+        stats["embedded"] += 1
+
+    if stats["embedded"]:
+        session.flush()
+        from memee.engine.search import _invalidate_embedding_cache
+
+        _invalidate_embedding_cache()
+    return stats
+
+
 def _semantic_dedup_pass(session: Session) -> dict:
     """Fold semantic-duplicate memories into their canonical entry (v2.2.4).
 
     Companion to the lexical dedup that the quality gate already runs at
     write time. The quality gate uses SequenceMatcher on normalised titles
     and catches "API keys in source" vs "Api Keys in Source"; semantic
-    dedup uses the existing 384-dim embeddings and catches "user prefers
+    dedup uses the existing 256-dim embeddings (config-driven) and catches "user prefers
     Vim" vs "Vim is the editor the user likes".
 
     Pipeline:
@@ -824,11 +1264,13 @@ def _semantic_dedup_pass(session: Session) -> dict:
     # Hydrate Memory rows we'll actually need. Build the id set from the
     # filtered pair lists so we don't fetch the whole corpus.
     needed_ids = {ids[i] for i in iu} | {ids[j] for j in ju}
-    rows = (
-        session.query(Memory)
-        .filter(Memory.id.in_(needed_ids))
-        .all()
-    )
+    # v2.4.21: dropping staged rows here (rather than from the embedding
+    # matrix) means a staged/active pair simply never resolves both
+    # sides, so the merge is skipped — a staged body can't be folded into
+    # a live memory before anyone has approved it.
+    rows = _own(
+        session.query(Memory).filter(Memory.id.in_(needed_ids))
+    ).all()
     by_id: dict[str, Memory] = {m.id: m for m in rows}
 
     # Track ids we already folded — skip them as either side of further pairs.
@@ -838,6 +1280,7 @@ def _semantic_dedup_pass(session: Session) -> dict:
         LARGE_CLUSTER_MERGE_LIMIT,
         merge_duplicate,
     )
+    from memee.storage.projects import merge_crosses_projects
 
     for idx in range(len(iu)):
         if stats["merged"] >= SEMANTIC_DEDUP_MAX_MERGES_PER_CYCLE:
@@ -859,17 +1302,32 @@ def _semantic_dedup_pass(session: Session) -> dict:
         # passes flagged for human review.
         if (a.id, b.id) in existing_edges or (b.id, a.id) in existing_edges:
             continue
+        if merge_crosses_projects(a, b):
+            continue
 
         # Tag overlap gate. Two pieces of canon about the same topic
         # should share most of their tags; if they don't, the embedding
         # similarity is probably picking up shared phrasing rather than
         # shared meaning (e.g. two unrelated patterns that both use the
         # word "always").
+        #
+        # The gate itself runs on ``_semantic_tags`` (lowercased, bookkeeping
+        # tags dropped) — a raw case-sensitive comparison silently missed a
+        # real cross-language duplicate pair tagged ``["godot", "ui", …]`` vs
+        # ``["Godot", "UI", …]`` (0.14 overlap instead of the true ~0.7), and
+        # without dropping ``import``/``claude``/… two unrelated import rows
+        # could clear the gate on shared provenance alone. ``new_tags`` below
+        # still unions the *raw* tag sets — the merge itself must not lose a
+        # memory's real tags or its provenance trail, only the overlap
+        # decision needs the topical view.
         a_tags = set(a.tags or [])
         b_tags = set(b.tags or [])
         if not a_tags or not b_tags:
             continue
-        overlap = len(a_tags & b_tags) / max(len(a_tags | b_tags), 1)
+        a_topical, b_topical = _semantic_tags(a), _semantic_tags(b)
+        if not a_topical or not b_topical:
+            continue
+        overlap = len(a_topical & b_topical) / max(len(a_topical | b_topical), 1)
         if overlap < SEMANTIC_DEDUP_TAG_OVERLAP_MIN:
             continue
 
@@ -906,6 +1364,7 @@ def _semantic_dedup_pass(session: Session) -> dict:
         # Deprecate the loser and link it to the winner with a typed edge
         # so an operator running `memee why` later can trace the merge.
         loser.maturity = MaturityLevel.DEPRECATED.value
+        loser.deprecated_reason = f"Merged into {winner.id[:8]}"
         session.add(
             MemoryConnection(
                 source_id=loser.id,
@@ -922,6 +1381,50 @@ def _semantic_dedup_pass(session: Session) -> dict:
         )
 
     session.flush()
+    return stats
+
+
+def _llm_dedup_pass(session: Session) -> dict:
+    """Nightly LLM-judge pass over the semantic-dedup grey band.
+
+    Thin wrapper over ``engine.dedup_judge.run_memory_dedup_judge`` — off by
+    default (``MEMEE_DREAM_LLM=1`` required, see ``dedup_judge.
+    dream_llm_dedup_enabled``), and the judge itself already degrades safely
+    (a single reachability probe skips the whole pass rather than timing out
+    per pair) so this wrapper only needs to catch anything unexpected and
+    turn the result into dream's stats/digest shape without ever failing the
+    cycle. ``commit=False`` keeps the pass inside dream's outer
+    ``BEGIN EXCLUSIVE`` transaction, same as every other phase here.
+    """
+    stats = {"merged": 0, "judged": 0, "digest": []}
+
+    from memee.engine.dedup_judge import dream_llm_dedup_enabled
+
+    if not dream_llm_dedup_enabled():
+        return stats
+
+    try:
+        from memee.engine.dedup_judge import run_memory_dedup_judge
+
+        result = run_memory_dedup_judge(session, apply=True, commit=False)
+    except Exception as e:  # pragma: no cover — dream must never die on this
+        logger.warning("dream: llm dedup judge pass failed: %s", e)
+        return stats
+
+    stats["merged"] = result["merged"]
+    stats["judged"] = result["judged"]
+    if result.get("endpoint_unreachable"):
+        stats["digest"].append(
+            "LLM_DEDUP: endpoint unreachable this cycle — grey-band pairs "
+            "left unresolved, will retry next dream run"
+        )
+    for p in result["pairs"]:
+        if p.get("skipped"):
+            continue
+        stats["digest"].append(
+            f"LLM_DEDUP: '{p['loser_title']}' folded into '{p['winner_title']}' "
+            f"(cos={p['cosine']:.3f}, judge=same)"
+        )
     return stats
 
 
@@ -965,18 +1468,46 @@ def _find_contradictions(session: Session) -> list[dict]:
     return contradictions
 
 
-def _boost_connected_memories(session: Session) -> int:
-    """Boost confidence of memories with high-confidence neighbors.
+def _count_well_connected_memories(session: Session) -> int:
+    """Count (never mutate) memories with 2+ high-confidence neighbors.
 
-    If a memory has 2+ connected neighbors with confidence > 0.6,
-    apply a small boost proportional to avg neighbor confidence.
+    v2.4.23 fix: this pass used to add
+    ``0.02 * avg_neighbor_confidence * len_factor`` straight onto
+    ``memory.confidence_score`` — a direct mutation that bypassed the
+    Beta posterior (``alpha``/``beta``) entirely. Two compounding effects
+    made that worse than a simple "confidence creeps up" bug:
 
-    R10 perf: was 1 + 2*E queries (edge fetch + ``session.get`` per neighbor
-    × every hypothesis/tested memory). Reshaped to 3 queries — pull all
-    relevant edges + all confidence rows once, then walk the in-memory
-    adjacency. Empirically ~50× faster on 1k memories with 3k edges.
+    1. ``confidence_score`` is supposed to be *derived* from the posterior
+       (``alpha / (alpha + beta)``, see ``confidence._posterior_mean``),
+       never assigned directly. Every legitimate write path honours that;
+       this was the one exception.
+    2. ``confidence._backfill_alpha_beta`` re-seeds ``alpha``/``beta`` from
+       whatever ``confidence_score`` currently holds whenever a memory has
+       no counted evidence (``alpha + beta`` still at the ``_PRIOR_PSEUDO_COUNT``
+       seed). Every nightly boost nudged ``confidence_score`` up with zero
+       evidence attached, and the next validate/invalidate/evaluate call on
+       that memory silently laundered the inflated number into ``alpha``/
+       ``beta`` as if it were real evidence — reaching ``alpha≈1.98,
+       beta≈0.02`` (confidence 0.99) for memories with zero validations or
+       applications, which is exactly what the ``recalibrate`` repair
+       command targets.
+
+    A dense neighbourhood of confident memories is a real signal — it just
+    isn't *validation* evidence, so it must never touch confidence/alpha/
+    beta. Nothing in ``router.py``/``search.py`` currently reads a
+    connectivity signal (checked 2026-09), so this pass is now read-only:
+    it reports how many hypothesis/tested memories sit in a well-connected
+    neighbourhood (``stats['well_connected']`` in the dream digest) without
+    writing anything. If a future ranking signal wants this, it belongs on
+    its own column or as a search-time boost — never folded into the
+    Bayesian posterior.
+
+    R10 perf note (unchanged): was 1 + 2*E queries (edge fetch + ``session.get``
+    per neighbor × every hypothesis/tested memory). Reshaped to 3 queries —
+    pull all relevant edges + all confidence rows once, then walk the
+    in-memory adjacency. Empirically ~50× faster on 1k memories with 3k edges.
     """
-    boosted = 0
+    well_connected = 0
     memories = (
         session.query(Memory)
         .filter(
@@ -1034,24 +1565,27 @@ def _boost_connected_memories(session: Session) -> int:
                 neighbor_confs.append(n_conf * strength)
 
         if len(neighbor_confs) >= 2:
-            avg_signal = sum(neighbor_confs) / len(neighbor_confs)
-            len_factor = min(len(neighbor_confs), 5)
-            boost = 0.02 * avg_signal * len_factor
-            memory.confidence_score = min(0.99, memory.confidence_score + boost)
-            boosted += 1
+            # Informational only — see the docstring. No write to
+            # confidence_score / alpha / beta happens here.
+            well_connected += 1
 
-    return boosted
+    return well_connected
 
 
 def _propose_promotions(session: Session) -> dict:
     """Find memories near promotion thresholds and push them over."""
     stats = {"proposed": 0, "applied": 0}
 
-    memories = (
-        session.query(Memory)
-        .filter(Memory.maturity != MaturityLevel.DEPRECATED.value)
-        .all()
-    )
+    # v2.4.21 staging: maturity is a claim about how much the org trusts
+    # a memory. A staged row has not been shown to the org at all, so it
+    # cannot accumulate the evidence promotion is supposed to reward —
+    # letting it climb the ladder in the pen would mean a memory could
+    # arrive as canon the moment it is committed.
+    memories = _own(
+        session.query(Memory).filter(
+            Memory.maturity != MaturityLevel.DEPRECATED.value
+        )
+    ).all()
 
     for memory in memories:
         old_maturity = memory.maturity
@@ -1136,3 +1670,578 @@ def _extract_meta_patterns(session: Session) -> list[str]:
         )
 
     return meta
+
+
+# ── Phase 5b: failure-driven revision (plan 4.x) ────────────────────────────
+
+# Marker prepended to a revised body so a memory is only ever annotated once —
+# a second dream run recognises its own banner and leaves the content alone
+# (it may still degrade maturity again if the failure rate is still climbing).
+_FAILURE_BANNER = "> ⚠ FAILING LESSON"
+
+_FAILURE_MIN_INVALIDATIONS = 3
+_FAILURE_MIN_RATIO = 0.5
+
+
+def _degrade_one_step(maturity: str) -> str:
+    """One rung down the maturity ladder (never straight to deprecated here)."""
+    order = [
+        MaturityLevel.CANON.value,
+        MaturityLevel.VALIDATED.value,
+        MaturityLevel.TESTED.value,
+        MaturityLevel.HYPOTHESIS.value,
+    ]
+    try:
+        i = order.index(maturity)
+    except ValueError:
+        return maturity
+    return order[min(i + 1, len(order) - 1)]
+
+
+def _failure_driven_revision(session: Session) -> dict:
+    """Rewrite + degrade lessons whose application repeatedly fails.
+
+    The lifecycle already *deprecates* memories with a very high invalidation
+    ratio (> 0.6). This is the softer, earlier signal Recuris describes: a
+    lesson that fails more often than it helps (invalidation ratio ≥ 0.5 over
+    ≥ 3 invalidations) gets an explicit "this keeps failing" banner prepended
+    to its body and its maturity knocked down one rung — a content revision,
+    not just a confidence nudge. Conservative and idempotent: only
+    lesson/pattern types, only once per body (the banner guards re-annotation).
+    """
+    stats = {"revised": 0, "digest": []}
+
+    rows = _own(
+        session.query(Memory).filter(
+            Memory.type.in_([MemoryType.LESSON.value, MemoryType.PATTERN.value]),
+            Memory.maturity != MaturityLevel.DEPRECATED.value,
+            Memory.invalidation_count >= _FAILURE_MIN_INVALIDATIONS,
+        )
+    ).all()
+
+    now = utcnow()
+    for m in rows:
+        inv = int(m.invalidation_count or 0)
+        val = int(m.validation_count or 0)
+        total = inv + val
+        if total == 0:
+            continue
+        ratio = inv / total
+        if ratio < _FAILURE_MIN_RATIO:
+            continue
+        if (m.content or "").startswith(_FAILURE_BANNER):
+            continue  # already revised — don't stack banners
+
+        banner = (
+            f"{_FAILURE_BANNER} — this lesson has been invalidated {inv} of "
+            f"{total} times in practice ({ratio:.0%}). Treat with caution and "
+            f"verify before applying; it is a candidate for rewrite or "
+            f"retirement.\n\n"
+        )
+        old_maturity = m.maturity
+        m.content = banner + (m.content or "")
+        m.maturity = _degrade_one_step(old_maturity)
+        stats["revised"] += 1
+        stats["digest"].append(
+            f"FAILING LESSON revised: '{m.title}' "
+            f"({old_maturity}→{m.maturity}, {ratio:.0%} invalidation)"
+        )
+        if old_maturity != m.maturity:
+            from memee.storage.audit import ACTION_DEPRECATE, log_event
+            log_event(session, ACTION_DEPRECATE, m)
+
+    if stats["revised"]:
+        session.flush()
+    return stats
+
+
+# ── Phase 5c: size discipline + auto-split (plan 4.5) ───────────────────────
+
+MAX_CONTENT_BYTES_DEFAULT = 8 * 1024
+# A parent must yield at least this many real sections to be worth splitting;
+# below it, splitting a merely-long memory into one child buys nothing.
+_MIN_SPLIT_SECTIONS = 2
+# Never mint an unbounded fan of children from one runaway memory in a cycle.
+_MAX_SPLIT_CHILDREN = 12
+_SPLIT_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+", re.MULTILINE)
+
+
+def _max_content_bytes() -> int:
+    raw = os.environ.get("MEMEE_MAX_CONTENT_BYTES")
+    if raw is None:
+        return MAX_CONTENT_BYTES_DEFAULT
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return MAX_CONTENT_BYTES_DEFAULT
+    return val if val > 0 else MAX_CONTENT_BYTES_DEFAULT
+
+
+def _split_sections(content: str) -> list[tuple[str, str]]:
+    """Split a body into ``(heading, section_text)`` chunks.
+
+    Prefers markdown headings (the shape our own 4.3 structured merge writes).
+    Falls back to blank-line-delimited paragraphs when there are no headings,
+    so an append-grown "Also: … Also: …" memory still splits sensibly.
+    """
+    content = content or ""
+    matches = list(_SPLIT_HEADING_RE.finditer(content))
+    sections: list[tuple[str, str]] = []
+    if matches:
+        # Preamble before the first heading, if any, is its own section.
+        if matches[0].start() > 0:
+            pre = content[: matches[0].start()].strip()
+            if pre:
+                sections.append(("Overview", pre))
+        for i, mobj in enumerate(matches):
+            start = mobj.start()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(content)
+            block = content[start:end].strip()
+            if not block:
+                continue
+            # Heading text = first line without the leading #'s.
+            first_line, _, rest = block.partition("\n")
+            heading = _SPLIT_HEADING_RE.sub("", first_line).strip() or f"Part {i + 1}"
+            sections.append((heading, rest.strip() or block))
+        return sections
+
+    # No headings — chunk by blank-line paragraphs.
+    paras = [p.strip() for p in re.split(r"\n\s*\n", content) if p.strip()]
+    return [(f"Part {i + 1}", p) for i, p in enumerate(paras)]
+
+
+def _pack_sections(
+    sections: list[tuple[str, str]], cap: int
+) -> list[tuple[str, str]]:
+    """Coalesce many small sections into as few cap-bounded children as needed.
+
+    Splitting one child per heading turns a memory with a dozen short headings
+    into a dozen near-empty fragments (some a few bytes). Instead, greedily
+    pack consecutive sections into a child until the next one would push it past
+    ``cap`` bytes, so every child is substantial. Headings are preserved inside
+    the packed body as ``## heading`` so nothing is lost. A single oversized
+    section still stands alone.
+    """
+    def _render(heading: str, body: str) -> str:
+        h = (heading or "").strip()
+        b = (body or "").strip()
+        if h and h.lower() not in ("overview",) and not h.startswith("Part "):
+            return f"## {h}\n{b}" if b else f"## {h}"
+        return b
+
+    packed: list[tuple[str, str]] = []
+    buf: list[tuple[str, str]] = []
+    buf_bytes = 0
+    for heading, body in sections:
+        piece = _render(heading, body)
+        pbytes = len(piece.encode("utf-8"))
+        if buf and buf_bytes + pbytes > cap:
+            head = buf[0][0]
+            packed.append((head, "\n\n".join(_render(h, b) for h, b in buf)))
+            buf, buf_bytes = [], 0
+        buf.append((heading, body))
+        buf_bytes += pbytes + 2
+    if buf:
+        head = buf[0][0]
+        packed.append((head, "\n\n".join(_render(h, b) for h, b in buf)))
+    return packed
+
+
+def _split_oversized_memories(session: Session) -> dict:
+    """Split memories past the byte cap into ``part_of`` children.
+
+    The parent is rewritten into a short index that links its children by id;
+    each child is a fresh Memory carrying one section, linked back with a
+    ``part_of`` MemoryConnection (source=parent, target=child). Findability is
+    preserved in both directions: children of a parent = edges from source,
+    parent of a child = edge into target. Conservative: only splits when a
+    memory both exceeds the cap and yields ≥ 2 sections.
+    """
+    from memee.provenance import stamp
+    from memee.engine.tag_index import sync_memory_tags
+
+    stats = {"split": 0, "digest": []}
+    cap = _max_content_bytes()
+
+    candidates = _own(
+        session.query(Memory).filter(
+            Memory.maturity != MaturityLevel.DEPRECATED.value,
+        )
+    ).all()
+
+    from memee.plugins import check_write_allowed
+
+    for parent in candidates:
+        content = parent.content or ""
+        if len(content.encode("utf-8")) <= cap:
+            continue
+        # Already an index for children we made earlier? Skip.
+        if parent.content and parent.content.lstrip().startswith("Split into "):
+            continue
+        # F4: don't manufacture more forbidden rows — if the parent's realm is
+        # disallowed by the brain policy (a legacy/import personal row on a Pro
+        # personal-OFF brain), leave it whole rather than spawn children.
+        _ok, _ = check_write_allowed(parent, session)
+        if not _ok:
+            continue
+
+        sections = _pack_sections(_split_sections(content), cap)
+        if len(sections) < _MIN_SPLIT_SECTIONS:
+            # Packs down to a single cap-bounded chunk — not worth splitting.
+            continue
+        sections = sections[:_MAX_SPLIT_CHILDREN]
+
+        child_ids: list[tuple[str, str]] = []
+        for n, (heading, body) in enumerate(sections, start=1):
+            if not body.strip():
+                continue
+            child_title = f"{parent.title} — part {n}: {heading}"[:500]
+            child = Memory(
+                type=parent.type,
+                title=child_title,
+                content=body,
+                tags=list(parent.tags or []),
+                maturity=parent.maturity,
+                confidence_score=parent.confidence_score,
+                source_type=parent.source_type,
+                quality_score=parent.quality_score,
+                organization_id=parent.organization_id,
+                scope=parent.scope,
+                # A chunk of a personal/confidential memory is just as private —
+                # inherit, never re-classify from a partial body that may not
+                # carry the marker the parent did.
+                realm=parent.realm,
+                sensitivity=parent.sensitivity,
+            )
+            stamp(child, default_agent="dream-split")
+            session.add(child)
+            session.flush()
+            sync_memory_tags(session, child)
+            session.add(MemoryConnection(
+                source_id=parent.id,
+                target_id=child.id,
+                relationship_type="part_of",
+                strength=1.0,
+            ))
+            child_ids.append((child.id, heading))
+
+        if not child_ids:
+            continue
+
+        index_lines = [
+            f"Split into {len(child_ids)} parts (exceeded {cap} bytes):",
+            "",
+        ]
+        for cid, heading in child_ids:
+            index_lines.append(f"- {heading} → [mem:{cid[:8]}]")
+        parent.content = "\n".join(index_lines)
+        # Audit the body rewrite: the parent's full body is replaced by a
+        # navigable index. `memee audit --memory <hash>` must show this edit,
+        # with the before/after hash proving what changed.
+        from memee.storage.audit import ACTION_EDIT, content_hash, log_event
+        log_event(
+            session, ACTION_EDIT, parent,
+            before_hash=content_hash(content), actor_agent="dream-split",
+        )
+        session.flush()
+
+        stats["split"] += 1
+        stats["digest"].append(
+            f"SPLIT: '{parent.title}' → {len(child_ids)} part_of children"
+        )
+
+    if stats["split"]:
+        session.flush()
+    return stats
+
+
+def _decompose_consolidated(session: Session) -> dict:
+    """Decompose consolidated import blobs into atomic ``part_of`` children.
+
+    Thin dream wrapper over :func:`memee.engine.decompose.decompose_all`; the
+    engine already scopes to the active brain's circulating rows, isolates
+    each blob in a SAVEPOINT and skips ``index`` parents, so the pass is
+    idempotent — run 2 finds nothing left to split. The local LLM is used only
+    when ``MEMEE_DREAM_LLM=1``; otherwise the heuristic splitter runs.
+    """
+    from memee.engine.decompose import decompose_all, dream_llm_enabled
+
+    summary = decompose_all(session, use_llm=dream_llm_enabled())
+    if summary.minted:
+        session.flush()
+    return {
+        "decomposed": summary.decomposed,
+        "children": summary.minted,
+        "digest": summary.digest(),
+    }
+
+
+# ── Phase 5d: quality refinement (honest re-score + review flag) ─────────────
+
+# Below this heuristic quality (1–5) a memory is worth a human look: flagged
+# with the ``needs-review`` tag so the app/CLI can surface it. Env-tunable.
+QUALITY_REVIEW_FLOOR_DEFAULT = 2.5
+NEEDS_REVIEW_TAG = "needs-review"
+
+
+def _quality_review_floor() -> float:
+    raw = os.environ.get("MEMEE_QUALITY_REVIEW_FLOOR")
+    if raw is None:
+        return QUALITY_REVIEW_FLOOR_DEFAULT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return QUALITY_REVIEW_FLOOR_DEFAULT
+    return val if 0 < val <= 5 else QUALITY_REVIEW_FLOOR_DEFAULT
+
+
+def _refine_quality(session: Session) -> dict:
+    """Re-score every active memory honestly and flag the weak ones.
+
+    Quality is scored at write time, but a memory's usefulness can drift — a
+    body grown by merges, an import fold that scored high on length alone — and
+    older rows predate scoring changes. This pass recomputes the heuristic
+    quality for all active memories (so search and the app see an honest
+    number), then keeps a ``needs-review`` tag in sync with the review floor:
+    added when a memory scores below it, removed when it recovers. It rewrites
+    no content — flagging is reversible and leaves the human in control.
+    Runs in every dream cycle, so it covers both a fresh import and the drift
+    of normal work.
+    """
+    from memee.engine.quality_gate import _assess_quality
+    from memee.engine.tag_index import sync_memory_tags
+
+    stats = {"rescored": 0, "flagged": 0, "unflagged": 0, "digest": []}
+    floor = _quality_review_floor()
+
+    memories = _scoped(
+        session.query(Memory).filter(
+            Memory.maturity != MaturityLevel.DEPRECATED.value,
+        )
+    ).all()
+
+    for mem in memories:
+        tags = list(mem.tags or [])
+        q = _assess_quality(mem.title or "", mem.content or "", tags)
+        if mem.quality_score != q:
+            mem.quality_score = q
+            stats["rescored"] += 1
+
+        has_flag = NEEDS_REVIEW_TAG in tags
+        if q < floor and not has_flag:
+            mem.tags = tags + [NEEDS_REVIEW_TAG]
+            sync_memory_tags(session, mem)
+            stats["flagged"] += 1
+            stats["digest"].append(
+                f"REVIEW: '{mem.title}' q={q:.1f} < {floor:.1f}"
+            )
+        elif q >= floor and has_flag:
+            mem.tags = [t for t in tags if t != NEEDS_REVIEW_TAG]
+            sync_memory_tags(session, mem)
+            stats["unflagged"] += 1
+
+    if stats["rescored"] or stats["flagged"] or stats["unflagged"]:
+        session.flush()
+    return stats
+
+
+# ── Phase 5e: usage decay — surfaced-but-passed-over memories drift down ─────
+
+# A memory must be passed over at least this many times (surfaced in a search
+# whose accepted result was a DIFFERENT memory) before it earns a decay, and
+# never once chosen in the window. Only fires on real "seen and rejected"
+# evidence, so mere absence of feedback never demotes anything.
+_DECAY_MIN_PASSOVERS = 3
+_DECAY_MAX_PER_CYCLE = 50
+_DECAY_WINDOW_DAYS = 14
+
+
+def _decay_passed_over(session: Session) -> dict:
+    """Soft-decay memories that were surfaced but consistently passed over.
+
+    The down-side of usage→confidence: for searches in the window that DID end
+    in an acceptance, every other candidate in that search's ranking snapshot
+    was "seen and not chosen". A memory passed over ``_DECAY_MIN_PASSOVERS`` times
+    and never chosen drifts confidence down (``soft_invalidate``) — so an
+    ignored memory fades from briefings instead of cluttering them. Canon and
+    deprecated rows are left alone; the cap bounds churn per cycle.
+    """
+    from collections import defaultdict
+    from datetime import datetime, timedelta, timezone
+
+    from memee.engine.confidence import soft_invalidate
+    from memee.storage.models import SearchEvent, SearchRankingSnapshot
+
+    stats = {"decayed": 0, "digest": []}
+    cutoff = datetime.now(timezone.utc) - timedelta(days=_DECAY_WINDOW_DAYS)
+
+    accepted = session.query(
+        SearchEvent.id, SearchEvent.accepted_memory_id
+    ).filter(
+        SearchEvent.created_at >= cutoff,
+        SearchEvent.accepted_memory_id.isnot(None),
+    ).all()
+    if not accepted:
+        return stats
+    accepted_by_event = {eid: mid for eid, mid in accepted}
+
+    passed_over: dict[str, int] = defaultdict(int)
+    chosen: dict[str, int] = defaultdict(int)
+    event_ids = list(accepted_by_event)
+    # Chunk the IN() so a big window doesn't blow the SQLite variable limit.
+    for i in range(0, len(event_ids), 500):
+        chunk = event_ids[i:i + 500]
+        for eid, mid in session.query(
+            SearchRankingSnapshot.event_id, SearchRankingSnapshot.memory_id
+        ).filter(SearchRankingSnapshot.event_id.in_(chunk)).all():
+            if mid == accepted_by_event.get(eid):
+                chosen[mid] += 1
+            else:
+                passed_over[mid] += 1
+
+    victims = [
+        mid for mid, n in passed_over.items()
+        if n >= _DECAY_MIN_PASSOVERS and chosen.get(mid, 0) == 0
+    ]
+    if not victims:
+        return stats
+
+    decayed_ids: list[str] = []
+    for mid in victims[:_DECAY_MAX_PER_CYCLE]:
+        mem = session.get(Memory, mid)
+        if mem is None:
+            continue
+        if mem.maturity in (MaturityLevel.DEPRECATED.value, MaturityLevel.CANON.value):
+            continue
+        before = mem.confidence_score
+        soft_invalidate(mem)
+        decayed_ids.append(mid)
+        stats["decayed"] += 1
+        stats["digest"].append(
+            f"DECAY: '{mem.title}' passed over {passed_over[mid]}× "
+            f"→ conf {before:.2f}→{mem.confidence_score:.2f}"
+        )
+
+    # Consume the pass-over evidence: delete the snapshot rows that fed this
+    # decay so a later nightly run does not re-count the SAME pass-overs and
+    # soft_invalidate the memory again (dream runs every night; without this the
+    # 14-day window re-decayed a memory ~14×, the mirror-image of acceptance
+    # learning, which teaches exactly once). Fresh pass-overs will accumulate
+    # new snapshots and can decay it again — once per accumulation, as intended.
+    for mid in decayed_ids:
+        for i in range(0, len(event_ids), 500):
+            chunk = event_ids[i:i + 500]
+            session.query(SearchRankingSnapshot).filter(
+                SearchRankingSnapshot.memory_id == mid,
+                SearchRankingSnapshot.event_id.in_(chunk),
+            ).delete(synchronize_session=False)
+
+    if stats["decayed"]:
+        session.flush()
+    return stats
+
+
+# ── Phase 5f: chronically ineffective warnings ───────────────────────────────
+
+INEFFECTIVE_TAG = "ineffective-warning"
+# ``warning_ineffective`` events (warning "violated", task succeeded) needed
+# before a warning is considered chronically ineffective. Env-tunable; 0 turns
+# the pass off.
+_INEFFECTIVE_MIN_DEFAULT = 5
+
+
+def _ineffective_min() -> int:
+    raw = os.environ.get("MEMEE_INEFFECTIVE_WARNING_MIN")
+    if raw is None:
+        return _INEFFECTIVE_MIN_DEFAULT
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return _INEFFECTIVE_MIN_DEFAULT
+
+
+def _flag_ineffective_warnings(session: Session) -> dict:
+    """Demote and flag anti-patterns that are violated again and again with
+    no consequence.
+
+    Evidence: >= ``MEMEE_INEFFECTIVE_WARNING_MIN`` (default 5)
+    ``warning_ineffective`` impact events, and NO ``mistake_made`` (a violation
+    that really hurt) or ``mistake_avoided`` (the warning steered an agent)
+    event. Such a warning is either mis-matching diffs (a false-positive
+    detector) or describing a risk that does not bite — both deserve a human
+    look, and neither deserves to keep ranking as if it were proven.
+
+    Action, once per flagging: ``soft_invalidate`` (one full β step — less
+    confidence, so it ranks lower in search and briefings) plus an
+    ``ineffective-warning`` tag as the review marker and the idempotency
+    guard (a flagged row is never demoted twice). The row is kept, content
+    untouched. When a ``mistake_made``/``mistake_avoided`` event later shows
+    the warning matters, the tag is lifted (confidence is left to recover
+    through normal validation).
+    """
+    from memee.engine.confidence import soft_invalidate
+    from memee.engine.impact import ImpactEvent, ImpactType
+    from memee.engine.tag_index import sync_memory_tags
+
+    stats = {"flagged": 0, "unflagged": 0, "digest": []}
+    threshold = _ineffective_min()
+    if threshold <= 0:
+        return stats
+
+    counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for mid, kind, n in (
+        session.query(
+            ImpactEvent.memory_id, ImpactEvent.impact_type, func.count(ImpactEvent.id)
+        )
+        .filter(
+            ImpactEvent.impact_type.in_([
+                ImpactType.WARNING_INEFFECTIVE.value,
+                ImpactType.MISTAKE_MADE.value,
+                ImpactType.MISTAKE_AVOIDED.value,
+            ])
+        )
+        .group_by(ImpactEvent.memory_id, ImpactEvent.impact_type)
+        .all()
+    ):
+        counts[mid][kind] = n
+
+    if not counts:
+        return stats
+
+    rows = _scoped(
+        session.query(Memory).filter(
+            Memory.type == MemoryType.ANTI_PATTERN.value,
+            Memory.maturity != MaturityLevel.DEPRECATED.value,
+            Memory.id.in_(list(counts)),
+        )
+    ).all()
+
+    for mem in rows:
+        c = counts[mem.id]
+        ineffective = c.get(ImpactType.WARNING_INEFFECTIVE.value, 0)
+        mattered = (
+            c.get(ImpactType.MISTAKE_MADE.value, 0)
+            + c.get(ImpactType.MISTAKE_AVOIDED.value, 0)
+        )
+        tags = list(mem.tags or [])
+        flagged = INEFFECTIVE_TAG in tags
+
+        if ineffective >= threshold and not mattered and not flagged:
+            before = mem.confidence_score
+            soft_invalidate(mem, weight=1.0)
+            mem.tags = tags + [INEFFECTIVE_TAG]
+            sync_memory_tags(session, mem)
+            stats["flagged"] += 1
+            stats["digest"].append(
+                f"INEFFECTIVE: '{mem.title}' violated {ineffective}\u00d7, "
+                f"never a mistake \u2192 conf {before:.2f}\u2192"
+                f"{mem.confidence_score:.2f}, flagged for review"
+            )
+        elif flagged and mattered:
+            mem.tags = [t for t in tags if t != INEFFECTIVE_TAG]
+            sync_memory_tags(session, mem)
+            stats["unflagged"] += 1
+
+    if stats["flagged"] or stats["unflagged"]:
+        session.flush()
+    return stats

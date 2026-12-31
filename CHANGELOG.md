@@ -7,6 +7,437 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-31
+
+**One memory for every AI you use, and it knows what still holds.** Local models
+get the same memory as Claude and Codex, notes say when a newer one changed them,
+and `memee proof` counts real use instead of what was shown.
+
+### Upgrading
+- Back up `~/.memee/memee.db`. It is upgraded on first use; a downgrade is not tested.
+- The embedding model changed after 2.4 (now Qwen3-Embedding-0.6B, 256 dimensions).
+  On Apple Silicon, single texts were also embedded wrongly before this release.
+  With the `vectors` extra, run `memee embed --rebuild` once.
+- `memee doctor --fix-hooks` installs the faster hook client. `memee doctor` alone
+  now only checks; `--fix` repairs.
+- `memee learn` no longer makes notes out of fix commits
+  (`MEMEE_MINT_FIX_COMMITS=1` restores it).
+
+### Added
+- `memee gateway`: an OpenAI-compatible address in front of local model servers that
+  adds who you are and the matching notes, says when memory has nothing, and learns
+  from finished conversations.
+- Shared server: `memee serve` over stdio relays to a running HTTP server of the same
+  memory, so a client no longer loads its own copy (`MEMEE_MCP_SHARED=0` off).
+- Codex sessions are learned from (`MEMEE_LEARN_CODEX=0` off).
+- `memee currency`: a model compares notes with newer ones of the same project and
+  attaches the correction; briefings, search and the gateway show it next to the note.
+- Replaced decisions: `memee decide --replaces`, `memee supersede`,
+  `decision_record(replaces=…)`.
+- `memee proof`: notes provably used, where, and across which apps; one report a month.
+- `memee consolidate`: variants of one rule become one rule, with undo.
+- `memee restore`: brings back notes retired by age.
+- `memee gloss` and `MEMEE_SEARCH_LANGUAGES`: notes are found from another language.
+- `memee scope label`, `memee profile scope`: what belongs to one project stays there.
+- `memee sensitivity`: corrects notes wrongly marked confidential because of a date.
+- `memee project merge` for duplicate projects; git worktrees count as one project.
+- `memee eval brief`, `eval briefing`, `eval quiet`: measure relevance on a copy.
+- `memee-hook-brief`: a small hook client that asks the running server.
+- A second model server as a fallback for background work, also when the first one
+  sleeps. `~/.memee/learn-exclude` names folders that are never learned from.
+- A model can pick a briefing's notes from 25 candidates (`MEMEE_BRIEF_PICK_*`).
+- `memee team`: share chosen notes with colleagues through your team's server. Nothing
+  else leaves your computer; colleagues' notes come as copies marked with their author.
+- `memee pack list` also shows the packs that ship with Memee.
+
+### Changed
+- Decisions and notes written by a person never expire by age.
+- Notes of two unrelated projects are never merged.
+- The per-prompt hook stays silent for prompts without a topic and shows a note only
+  when it matches; the first prompt with a topic gets a task briefing.
+- A personal memory can mature through use over time in independent sessions; canon
+  also needs the user's confirmation.
+- Learning keeps at most three notes per conversation and only what would change a
+  future session.
+- MCP tools accept near-miss argument names and report what they could not place.
+- The plain install no longer warns about the missing embedding model on each command.
+
+### Fixed
+- New installs got version 2 of the `mcp` library, where the server could not start.
+  Memee now asks for version 1 (this also affects every 2.x release).
+- Learning from conversations failed without the `vectors` extra (missing `numpy`).
+- `memee doctor` and `memee connector status` no longer hang when Tailscale is
+  installed but stopped.
+- `memee setup` opened the phone connector, a public address, when nobody answered
+  the question. It now needs a yes, and the text says the address is public.
+- The `starter` pack that `memee setup` installs was missing from the package.
+- Packs that ship with Memee no longer print a warning about a missing signature.
+- Merged notes carry a retirement date, so no reader takes them for current.
+- Dated notes were read as containing phone numbers and left out of briefings.
+- Events filed under a project count as work, not as private life.
+- A hook on an overloaded machine ends silently instead of with a timeout error.
+- Citing a note in the conversation that recorded it no longer counts as use.
+- The memory cache of the Metal backend is returned after embedding.
+
+## [2.8.0] - 2026-10-22
+
+**Knowledge that matures, briefings that earn their tokens.** Behavioural
+evidence lets used, corroborated memories reach `validated` (and contrary
+outcomes push back); reads are attributed to the agent that made them;
+per-prompt briefings stop repeating themselves; insight, the daily
+interview and weekly profile synthesis run in dream; staging gets a review
+loop on every surface.
+
+### Fixed
+- `memee brief` no longer blocks on an inherited open, empty stdin (a
+  script's `$( … )` or `ssh host memee brief`); the hook payload is read
+  only when the descriptor is ready within 0.5 s.
+
+### Added
+- Read attribution: search and briefing events now carry the real actor and
+  session (`provenance.resolve_actor`): `MEMEE_AGENT`, then the hook
+  (`claude-code-hook`, detected from the stdin payload), then the MCP
+  `clientInfo.name` (plus the HTTP `mcp-session-id`), else `cli`. Before,
+  every MCP and hook read was filed as `cli`.
+- `briefing_bullets` ledger (migration `c2d3e4f5a6b7`) and
+  `memee adoption --layers`: shown vs used per briefing layer.
+- Per-prompt trim for the hook briefing: a non-critical bullet already shown
+  to this session within `MEMEE_BRIEF_DEDUPE_MINUTES` (default 30, `0` off)
+  is not re-injected, the citation footer is sent once per session, and
+  per-prompt briefings cap at `MEMEE_BRIEF_MAX_BULLETS` (default 5). Layer 0
+  criticals are never trimmed.
+- **Behavioural evidence** (`engine/behavioral.py`, table `behavioral_evidence`,
+  migration `c9d8e7f6a5b4`): honest, fractional movement of the Beta posterior
+  from outcomes. A memory used in a session corroborated by a landed non-fix
+  commit or a green test run earns alpha +0.3 (cross-project / cross-model /
+  diminishing-repeat bonuses as in `update_confidence`); a memory shown in a
+  session that ended in a fix/revert commit over the same area, applied right
+  before a user correction, or that lost a flagged conflict earns beta
+  +0.3 / +0.5 / +0.4. Guards: once per memory per project per day, daily
+  weight cap, implicit support capped at 2.0 + 0.5 x explicit evidence,
+  contra capped below every deprecation threshold, no support at all for a
+  contested memory (the 2026-09-02 audit hole), never above `validated`
+  (canon re-checks its SPRT gate on explicit alpha only), `validated` by
+  behaviour needs >= 3 distinct projects or >= 5 distinct sessions on
+  distinct days. Audit verbs `validate_behavioral` / `invalidate_behavioral`.
+  Kill switch `MEMEE_BEHAVIORAL_EVIDENCE=0`.
+- Dream pass: flagged conflict losers take behavioural beta.
+
+## [2.7.1] - 2026-10-21
+
+**The learning loop, a month in.** Session lessons were being extracted but
+nobody reviewed the staging pen (398 waiting, none promoted), the regex
+correction miner put raw chat lines into circulation, and the review
+matcher still treated punctuation as code.
+
+### Added
+- `memee stage auto [--apply] [--drop-stale]`: staged rows that are at least
+  7 days old, quality >= 4.0, conflict-free, not personal/sensitive and not
+  junk are promoted as hypotheses (duplicates merge into the active row).
+  Runs nightly in dream; `MEMEE_STAGE_AUTO=0` disables.
+- `memee stage purge-junk [--apply]`: deprecates raw user utterances the
+  regex miner once minted as lessons. New regex corrections are staged and
+  junk-filtered.
+- `memee learn --drain --until-empty --max-seconds N [--concurrency N]`:
+  probes the endpoint first, exits 0 when it is down; meant for a periodic
+  LaunchAgent. Dream drains up to 50 sessions a night.
+- Dream prunes stale and superseded handoffs every night
+  (`MEMEE_DREAM_CONTEXT_PRUNE=0` disables).
+- Dream flags chronically ineffective warnings (>= 5 ineffective, no
+  mistake events): one soft demotion plus an `ineffective-warning` tag,
+  lifted again if a mistake event shows the warning matters.
+- `memee status` and the task-less briefing show the staging backlog.
+
+### Fixed
+- Review: camelCase tokens were lowercased before the code-shape check,
+  and a trailing sentence dot (`e.g.`, `phone.`) counted as a dotted call.
+  Evidence is now tiered (qualified calls / snake_case strong, bare
+  camelCase / file names weak and counted only in pairs), parenthetical
+  examples and project-name tags are ignored, and triggers naming three or
+  more identifiers need two distinct hits.
+
+## [2.7.0] - 2026-09-24
+
+**Import your history, and a memory that actually learns.** Memee can now
+start full instead of empty: point it at your ChatGPT, Claude, or Claude Code
+history and it mines the knowledge you already built up. And an audit of a
+real 522-memory brain found the learning loop open end to end — briefings
+routed on no task, zero validations ever recorded, confidence inflated
+without evidence, handoffs never closed. This release closes it.
+
+### Added
+
+- **`memee import <chatgpt|claude|claude-code|generic>`.** Bring historical
+  memory in from another agent's export. It works like a brain, not a firehose:
+  three phases — **detect projects → filter to what matters → consolidate each
+  topic into one memory** — so thousands of conversations become dozens of
+  curated memories instead of thousands of fragments.
+  - **Domain-agnostic importance.** What matters is judged by embedding clusters
+    (`--cluster`) — big recurring clusters are real topics, one-offs are noise —
+    with an optional local LLM judge (`--llm --judge`) that reads each cluster,
+    decides whether it's a coherent theme, and names it. It surfaces the
+    recurring work of a lawyer, doctor, or accountant just as well as an
+    engineer's; work vocabulary is only a hint, never a filter.
+  - **Known-project whitelist (`--match-known`).** Keep only conversations that
+    match a project already in your brain (seeded by a prior Claude import), so a
+    raw ChatGPT export adds depth to your real projects instead of minting junk.
+  - **Nothing lands blind.** Default is a dry-run that only reports what it would
+    import; `--commit` writes to the staging pen (`memee stage commit` to
+    promote), and `memee dream` then consolidates. A whole import is reversible.
+  - **Adapters:** Claude (projects + memories + summary), ChatGPT (including
+    sharded `conversations-*.json`), Claude Code (transcripts auto-discovered on
+    disk), and a generic folder-of-notes reader. Also available as an Import
+    screen in the desktop app and over the REST API.
+  - Full reference: `docs/import-history.md`.
+- **`memee forget --source <prefix>`.** Wholesale rollback — deprecate (or
+  `--purge`) every memory whose source starts with a prefix, e.g.
+  `memee forget --source import:chatgpt --purge` to undo a whole import.
+
+### Changed
+
+- **Default embedding model → `Qwen/Qwen3-Embedding-0.6B` at 256 dimensions**
+  (Matryoshka-truncated), replacing all-MiniLM-L6-v2/384. Stronger retrieval in
+  a smaller vector, with query/document instruction prompts. Configurable via
+  `MEMEE_EMBED_MODEL` / `MEMEE_EMBED_DIM`; run `memee embed --rebuild` once after
+  switching, since vectors from different models live in incompatible spaces.
+
+
+### Fixed — the 2026-09-24 audit of a live brain
+
+- **Per-prompt briefings routed on nothing.** The UserPromptSubmit hook passed
+  `--task "$CLAUDE_USER_PROMPT"`, a variable Claude Code never exports; 1457
+  of 2844 briefings had an empty task. `brief` now reads `prompt` from the
+  hook's stdin payload (harness notifications stripped, capped at 2000 chars).
+- **Relevance floor.** A prompt with no informative terms ("co dál?", "ok",
+  "2, 3, 4") routes nothing and the hook stays silent
+  (`MEMEE_BRIEF_MIN_SCORE`). A scoped authoritative memory no longer leaks
+  into every stackless project as filler.
+- **Implicit credit never landed.** `learn --auto` diffed only the unstaged
+  tree and never knew a commit had landed, so outcome learning never
+  corroborated anything (`application_count` summed to 2). It now diffs
+  against `HEAD` and detects the session's own commit.
+- **Confidence without evidence.** Dream's connectivity boost wrote straight
+  into `confidence_score` and was laundered into α/β (imports sat at 0.99).
+  Confidence is now posterior-only; `memee recalibrate [--apply]` repairs a
+  store (102 zero-evidence rows at ≥0.95 → 0).
+- **Review false positives.** Anti-pattern "violations" matched on plain
+  English words; behavioural warnings (not visible in a diff) can no longer
+  be violated, and review's internal lookups no longer pollute search
+  telemetry (318 bogus `warning_ineffective` events in the audited brain).
+- **Wholesale propagation.** A bookkeeping `import` tag and decompose's link
+  copying linked every import to every imported project; `memee
+  propagate-repair [--apply]` removes the spurious links.
+- **Connector crash loop.** A second LaunchAgent on the same port restarted
+  every 10 s for weeks and printed the OAuth owner code into a 0644 log.
+  Port pre-flight, `ThrottleInterval`, duplicate-agent detection, 0600 log
+  capped at 10 MB, owner code never printed off-TTY, `memee connector
+  rotate-code`.
+
+### Added — closing the loop
+
+- **Tool-grounded usage credit**: a memory fetched via `memory_get` /
+  `get_briefing` and then cited or quoted counts as used (usage only, never α/β).
+- **LLM session-lesson extraction** (`memee learn --drain`): SessionEnd
+  enqueues, a worker asks a local LLM for 0–5 lessons per session and stages
+  them for review; the nightly dream drains when `MEMEE_SESSION_LLM_BASE_URL`
+  is set.
+- **Semantic dedup**: embeddings at write time in `memee serve` / `memee api`;
+  an LLM judge for the cosine grey band `[0.70, 0.92)` (`memee dedupe
+  --judge`, `memee profile dedupe --judge`, dream with `MEMEE_DREAM_LLM=1`),
+  verdicts cached per pair.
+- **Handoff hygiene**: a new handoff supersedes older ones in the same thread,
+  briefings show one pointer per thread and age out after 14 days, `memee
+  context prune [--apply]` clears a backlog.
+
+## [2.6.0] - 2026-08-29
+
+**Memee becomes a personal memory hub.** The engine that built company-wide
+canon now also holds a person's own memory, cleanly separated from work: every
+memory lives in one of **three realms** — professional, personal, or project —
+and the personal realm is private by default and never leaves the person who
+owns it. A new personal layer records what happened (episodes) and who you are
+(an editable profile). PII is detected on the way in. And a **Memee Pro** edition
+lets a company turn the personal realm off org-wide, so a firm never holds its
+employees' personal data. The desktop memory hub gets its first pass in the
+menubar.
+
+### Added
+
+- **Three memory realms.** Every memory now belongs to a realm —
+  **professional** (work knowledge, shared across your work agents),
+  **personal** (who you are, preferences, life context — private by default,
+  opt-in to share), or **project** (what you're working on now — ephemeral).
+  `Memory.realm` and `Memory.sensitivity` are set automatically at write time;
+  briefing, propagation, and delivery all respect the realm. See
+  `docs/personal-memory-design.md`.
+- **Per-brain policy.** `memee brain policy` shows the active brain's allowed
+  realms and sharing rules; `Brain.policy` (JSON) drives which realms an agent
+  may write and what may be shared or promoted.
+- **Personal / episodic layer.** A new `Episode` timeline records what happened
+  ("recorded X", "decided Y"), and an editable `ProfileFact` store holds who you
+  are. New CLI: `memee episode`, `memee timeline`, `memee profile`. New MCP
+  tools: `episode_record`, `timeline_read`, `profile_set`, `profile_get`.
+- **PII detection.** A regex tier in `redaction.py` recognises emails, phone
+  numbers, and national ids; it routes sensitivity at write time (an email makes
+  a memory *confidential*, a card number *secret*) and scrubs PII above a
+  ceiling on delivery. A hard blocklist rejects identity-document, credential,
+  and criminal/immigration material before it is ever stored.
+- **Memee Pro edition.** `memee edition` reports whether Memee is running as
+  **personal** (all realms, personal realm is core) or **pro** (for companies).
+  In Pro the **personal realm can be disabled org-wide** by admin policy, so a
+  firm never holds employees' personal data; when the personal realm is allowed,
+  it stays strictly private to the employee and can never be promoted to team or
+  org scope. Selected via `MEMEE_EDITION`, the `memee-team` plugin, or
+  `Brain.policy`. See `docs/editions.md`.
+- **Desktop memory hub (first pass).** The macOS menubar app (`memee bar`) grows
+  toward a full memory hub — surfacing realms and what Memee remembers. The
+  native Swift shell and Windows build are the next stage; see
+  `docs/product-spec.md`.
+
+### Changed
+
+- **Positioning.** Memee is now framed as a personal memory hub for everyone,
+  with a Pro edition for companies — not solely institutional memory for AI
+  agent companies. The full engine (confidence scoring, maturity, cross-project
+  propagation, CMAM/Memory-Tool delivery) is unchanged and still MIT.
+- **Write path** runs realm/sensitivity classification (`plugins.on_record`) and
+  a write-allowed check (`plugins.check_write_allowed`) — fail-open, so the
+  single-user personal edition (all realms allowed) behaves exactly as before.
+- **MCP surface** grows to 27 tools (18 core + 9 admin) with the four
+  episode/profile tools; SQLAlchemy models to 20 (`Episode`, `ProfileFact`);
+  engine modules to 31 (`episodes`, `profile`, `realm_filter`).
+
+
+## [2.5.0] — 2026-08-29
+
+**One Memory, Waves 0–5.** Memee grows a memory that survives past the end
+of a session: it now reaches the Claude and ChatGPT phone apps over a
+private authenticated connector, writes back what it learned from a
+finished conversation, hands unfinished work to the next session, keeps an
+audit trail and a real erasure path, records the history of every memory,
+and can run on Postgres with multiple isolated brains. A security pass over
+the new network surface closes every hole an adversarial review found.
+
+### Added
+
+- **Remote connector for the Claude / ChatGPT apps.** `memee connector up`
+  brings the whole memory to your phone in one command: it starts the MCP
+  server, opens a private Tailscale Funnel, and prints a URL plus an owner
+  code to paste into the app. `memee connector status` / `code` reprint the
+  details; `memee connector down` tears it down. Full guide in
+  `docs/remote-serve.md`.
+- **HTTP transport for the MCP server.** `memee serve --transport http`
+  exposes Memee over streamable-HTTP so any remote MCP client can reach it.
+  Three independent guards protect an off-loopback bind — an `OAuth 2.1`
+  bearer, a `MEMEE_TOKEN` bearer, or a path secret in the URL — and binding
+  off loopback without one of them is refused.
+- **OAuth 2.1 authorization server** on the HTTP transport (PKCE, dynamic
+  client registration, token revocation, rotating refresh tokens), so
+  Claude.ai and ChatGPT connectors can authorize themselves. A human owner
+  code gates the consent step — learning the URL is not enough to connect.
+- **Session write-back.** `memee learn --transcript <file.jsonl>` mines a
+  finished conversation for lessons, anti-patterns, and hand-offs — no LLM
+  in the loop — and a new `SessionEnd` hook does it automatically at the end
+  of every session. Corrections you made out loud now become memories
+  instead of dying with the chat.
+- **Context store** (`memee context list/show/resolve`) for unfinished
+  work: a hand-off the next session picks up, kept deliberately outside the
+  quality gate so "still need to wire X" is preserved without polluting
+  canon.
+- **Memory history + staging.** `memee history` / `memee diff` show what a
+  memory used to say and how it changed. `memee record … --stage` (plus
+  `memee stage list/commit/drop`) records into a holding pen that stays out
+  of circulation until you commit it.
+- **Audit trail + real erasure.** `memee audit` lists who recorded,
+  validated, deprecated, or purged what. `memee forget <hash>` deprecates;
+  `--purge` hard-deletes the body and everything quoting it, leaving only a
+  tombstone.
+- **`memee show` / the `memory_get` MCP tool** fetch a single memory's full
+  body by id, and briefings now carry memory content inline instead of only
+  titles.
+- **Export.** `memee export --format md|csv` writes the knowledge base out
+  with provenance front-matter and cross-links.
+- **REST API.** `memee api` serves 9 GET reads on loopback plus a
+  token-gated write path (4 POST + 1 DELETE).
+- **Scheduled dreaming.** `memee dream-schedule install` runs the nightly
+  `memee dream` pass automatically (launchd on macOS, cron on Linux).
+- **Anthropic Memory Tool adapter.** An agent written straight against the
+  Messages API now gets the whole institutional memory as a `/memories/`
+  directory tree, the same layout as the CMAM bridge.
+- **MCP resources and prompts.** Clients can attach `memee://canon`,
+  `memee://project/{path}/brief`, and `memee://contexts` directly, and ask
+  for a `brief` or `record_learnings` prompt — a write-back path for clients
+  with no session hook.
+- **Postgres backend.** Set `MEMEE_DATABASE_URL` to a `postgresql://` URL to
+  run on Postgres instead of SQLite; the schema is identical, with a
+  `tsvector`/GIN full-text layer in place of FTS5.
+- **Multi-brain namespacing.** `MEMEE_BRAIN` / `--brain` scopes every
+  read and write to a named brain above the project level; existing
+  single-user databases keep working as the `default` brain with no backfill.
+- **Provenance stamping.** Every write records the session and agent it came
+  from, so confidence scoring can tell which model and which session taught
+  each lesson.
+- **Wider tool auto-configuration.** `memee doctor` now recognizes and wires
+  up Codex, Gemini CLI, Continue, Zed, and VS Code alongside Claude Code.
+- **Content-quality passes:** write-time contradiction detection (a clashing
+  memory is stored flagged and linked to its counterpart), semantic
+  auto-routing of near-duplicates into sections, automatic splitting of
+  oversized memories into a navigable parent + children, and failure-driven
+  revision that rewrites lessons that keep getting invalidated.
+- **Starter pack** seeded on first run so a fresh install has day-one canon.
+
+### Changed
+
+- **The MCP tool list is split.** A session lists 14 task tools by default;
+  the 9 knowledge-base maintenance tools appear only under
+  `MEMEE_MCP_ADMIN=1`, so a long menu no longer costs context and degrades
+  tool choice on every request.
+- **Writes are serialized.** Concurrent writers go through a single-writer
+  discipline (`BEGIN IMMEDIATE` + busy-timeout + bounded retry on SQLite;
+  a no-op on Postgres, which uses MVCC), closing the half-migrated-database
+  race.
+- **Plain-language briefings (opt-in).** Set `MEMEE_BASIC_LANGUAGE=1` and
+  the maturity ladder renders in everyday words (canon → proven,
+  validated → confirmed, tested → tried once, hypothesis → new idea,
+  deprecated → retired) in the human-facing briefing. The default and every
+  internal surface (`memee status`, `--json`) stay technical.
+- The Team pricing tier now lists managed Postgres as included rather than
+  planned, since the backend shipped in core.
+
+### Fixed
+
+- **The Python 3.12+ `sqlite3` datetime `DeprecationWarning`** (hundreds per
+  test run) is gone: Memee registers its own ISO-8601 UTC datetime and date
+  adapters/converters at import time.
+- Documentation drift across `CLAUDE.md` and `README.md` reconciled against
+  the code — MCP tool counts (23 = 14 core + 9 admin), engine modules (28),
+  CLI commands (69 across 10 sub-groups), SQLAlchemy models (18), REST
+  endpoints, the single OrgMemEval number (81.1 / 88 = 92.2 %), and test
+  counts all match reality again.
+
+### Security
+
+An adversarial review of the new network surface drove a hardening pass.
+All findings below are fixed:
+
+- **OAuth denial-of-service.** The authorization endpoints could be driven
+  to exhaust resources with unbounded or malformed input; requests are now
+  bounded and rate-limited.
+- **OAuth owner-code enforcement.** The consent step now strictly requires
+  the owner code, so knowing the public connector URL is not sufficient to
+  authorize a client, and the code path is hardened against replay.
+- **CSRF on the consent flow.** The authorization/consent flow is now
+  protected against cross-site request forgery.
+- **Retry deadline on schema migration.** A held write lock during the
+  lock-safe bootstrap is retried to a shared deadline instead of being
+  silently swallowed, which had allowed a half-migrated database.
+- **Memory Tool write gate.** Writes through the Anthropic Memory Tool
+  adapter are constrained to the intended store so a path cannot escape it.
+- Secrets are redacted at write time across the CMAM export, the Memory Tool
+  adapter, transcript mining, and context hand-offs, and the `memee://contexts`
+  resource is scoped to the serving project plus global rather than exposing
+  every project's hand-offs.
+
 
 ## [2.4.18] — 2026-05-29
 

@@ -19,8 +19,8 @@ The 7× figure came from an earlier variant of the simulation that double-counte
 
 | Metric | Value | Source |
 |---|---|---|
-| OrgMemEval total | **92.2 / 100** | `memee.benchmarks.orgmemeval` |
-| Competitor baseline on OrgMemEval | 2.3 / 100 (Avoidance scenario only) | same |
+| OrgMemEval total | **81.1 / 88 = 92.2 %** | `memee.benchmarks.orgmemeval` |
+| Competitor baseline on OrgMemEval | 2.3 / 88 ≈ 3 % (Avoidance scenario only) | same |
 | Retrieval hit@1 (12-memory bench) | **100 %** (gate: ≥50 %) | `tests/test_search_ranking.py` |
 | Retrieval hit@3 | **100 %** (gate: ≥90 %) | same |
 | Router token avg per task | **39** tokens (min 18, max 67, cap 500) | `docs/benchmarks.md#router-output-measured` |
@@ -52,25 +52,26 @@ Three things it does not and cannot test:
 
 ## OrgMemEval v1.0
 
-Eight scenarios, 100 total points. Run `memee benchmark` or `python -m memee.benchmarks.orgmemeval`. Each scenario seeds a clean DB, exercises one capability, and returns a score plus a competitor baseline (derived from each system's documented architecture).
+Seven scenarios, 88 total points (the eighth, Research, was retired in v2.0.0 with the autoresearch engine — the ceiling moved 100 → 88). Run `memee benchmark` or `python -m memee.benchmarks.orgmemeval`. Each scenario seeds a clean DB, exercises one capability, and returns a score plus a competitor baseline (derived from each system's documented architecture).
+
+Re-run on HEAD (v2.4.18) 2026-08-28:
 
 | # | Scenario | Max | Memee | % | What it measures |
 |---|---|---:|---:|---:|---|
 | 1 | Propagation | 15 | **15.0** | 100 % | New validated pattern reaches N of 25 target projects |
 | 2 | Avoidance | 15 | **15.0** | 100 % | Known anti-patterns pushed to all 27 target projects |
-| 3 | Maturity | 12 | 6.9 | 58 % | Canon % + validated % + avg confidence over 30 weeks |
-| 4 | Onboarding | 12 | **12.0** | 135 %* | Inherited memory count vs relevant baseline (ratio capped at 1.0) |
+| 3 | Maturity | 12 | 10.2 | 85 % | Canon % + validated % + avg confidence over 30 weeks |
+| 4 | Onboarding | 12 | **12.0** | 156 %* | Inherited memory count vs relevant baseline (ratio capped at 1.0) |
 | 5 | Recovery | 12 | **12.0** | 100 % | Projects warned within 1 propagation cycle of a new critical AP |
-| 6 | Calibration | 10 | 8.3 | 83 % | Pearson correlation between confidence and ground-truth quality (r=0.83) |
-| 7 | Synthesis | 12 | **12.0** | 100 % | Dream-mode connections + contradictions + boosts |
-| 8 | Research | 12 | 11.0 | 92 % | Autoresearch keep-rate + insight generation across 5 experiments, 150 iters |
-| — | **Total** | **100** | **92.2** | **92 %** | |
+| 6 | Calibration | 10 | 8.5 | 85 % | Pearson correlation between confidence and ground-truth quality (r=0.85) |
+| 7 | Synthesis | 12 | 8.4 | 70 % | Dream-mode connections + contradictions + boosts |
+| — | **Total** | **88** | **81.1** | **92 %** | |
 
-*Onboarding raw pct is 135 % because `inherited/relevant` exceeds 1.0 when cross-department patterns transfer; the scenario score is capped at max points.*
+*Onboarding raw pct is 156 % because `inherited/relevant` exceeds 1.0 when cross-department patterns transfer; the scenario score is capped at max points.*
 
-Competitor baseline total on this benchmark: **2.3 / 100** — most scenarios explicitly score 0 because competing architectures (Mem0, Zep, Letta, MemPalace, CLAUDE.md) have no equivalent capability. The only non-zero is Avoidance, where a simulated 15 % manual-check rate yields 2.3 points. Scoring code is open in `src/memee/benchmarks/orgmemeval.py` — disagree with a baseline, send a PR.
+Competitor baseline total on this benchmark: **2.3 / 88** — most scenarios explicitly score 0 because competing architectures (Mem0, Zep, Letta, MemPalace, CLAUDE.md) have no equivalent capability. The only non-zero is Avoidance, where a simulated 15 % manual-check rate yields 2.3 points. Scoring code is open in `src/memee/benchmarks/orgmemeval.py` — disagree with a baseline, send a PR.
 
-**Reproduce:** `python -m memee.benchmarks.orgmemeval` (≈9 s, deterministic with seed 42).
+**Reproduce:** `python -m memee.benchmarks.orgmemeval` (≈4 s, deterministic with seed 42).
 
 ## Router output (measured)
 
@@ -215,7 +216,14 @@ Final-state metrics after the 18-month run:
 - **Hallucinations caught:** 4 of 7 at the quality gate, remaining 3 killed by peer invalidation ({=/}quarantine)
 - **Dedup merges:** 423 | **Propagated cross-project links:** 257 | **Autoresearch experiments:** 5
 
-**ROI calc (flat-pricing update):** $2,400 dev time + $3,911 tokens = $6,311 saved against $49 / mo × 12 = $588 Team-tier cost = **10.7× annual ROI**. (Older drafts of this doc quoted $199 / mo × 12 = $2,388 under the deprecated per-seat model; that gave 2.6×. The flat tier is cheaper because Memee is memory infrastructure, not a per-seat productivity tool — its cost doesn't need to scale with headcount.) Enterprise tier at $12,000 / yr lands at 0.5× on token + dev savings alone; the Enterprise case is paid for by *avoided incidents* (12 → 3 / mo) and compliance value, not token math.
+**ROI calc:** $2,400 dev time + $3,911 tokens = **$6,311 saved per year**. The multiplier depends entirely on which denominator you use:
+
+| Denominator | Annual cost | ROI |
+|---|---:|---:|
+| Deprecated $199 / mo per-seat model | $2,388 | **≈3×** ← the number we publish |
+| Current flat $49 / mo Team tier | $588 | 10.7× |
+
+We publish the conservative **≈3×** everywhere (README, CLAUDE.md) rather than the flatter-pricing 10.7×, on the same principle as the drift notice at the top of this page: a smaller honest number beats a bigger flattering one. Note that the A/B study's 10.7× is a *different* measurement entirely — an effort ratio (1,340 min saved / 125 min invested), not dollars — and the numerical coincidence is just that. Enterprise tier at $12,000 / yr lands at 0.5× on token + dev savings alone; the Enterprise case is paid for by *avoided incidents* (12 → 3 / mo) and compliance value, not token math.
 
 **Incident trend** (incidents/month, approximated): M1–M5 ≈12/mo → M15 ≈8/mo → M20 ≈2–3/mo. Trend is down and monotonic after week ~20 as the knowledge base matures.
 
@@ -282,7 +290,7 @@ pytest tests/test_search_ranking.py   -q -s   # hit@1=100%, hit@3=100%
 pytest tests/test_benchmarks.py       -q -s   # competitive + raw perf
 pytest tests/test_perf_stress.py      -q -s   # 8k mem / 16k validations
 pytest tests/test_gigacorp.py         -q -s   # 18-month 100-project sim
-python -m memee.benchmarks.orgmemeval         # 92.2 / 100
+python -m memee.benchmarks.orgmemeval         # 81.1 / 88 = 92.2 %
 ```
 
 Each test file prints a human-readable report. Seeds are fixed (`random.seed(2026)` / `42`) so outputs are reproducible across runs on the same machine. Small drift (≈1 % in search latency, ±1 in counts that depend on thread interleaving) is normal between hardware.

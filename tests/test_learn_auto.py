@@ -159,3 +159,201 @@ def test_learn_manual_mode_reports_when_no_diff(tmp_path, monkeypatch):
     result = runner.invoke(cli, ["learn", "--project", str(tmp_path)])
     assert result.exit_code == 0
     # Manual mode is allowed to be loud.
+
+
+# ── RC-A / RC-B: diff sourcing + commit auto-detection ───────────────────
+#
+# Live-data finding (2026-09 implicit-learning audit): 522 memories, 520
+# still ``hypothesis``, SUM(application_count) == 2. Root cause: the Stop
+# hook's diff came from plain ``git diff`` (working tree vs the INDEX only —
+# misses a staged change, and is EMPTY once the session's own work has been
+# committed, which is how most real sessions end), and nothing ever passed
+# ``--commit-message``, so ``commit_landed`` was always False and
+# ``learn_from_outcome`` never had a corroboration signal to read. The tests
+# below pin the fix: ``git diff HEAD`` (staged + unstaged) plus an
+# auto-detected recent commit, with no new flags required from the hook.
+
+
+def _git(repo, *args):
+    subprocess.run(["git", *args], cwd=repo, check=True)
+
+
+def _init_repo(repo):
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "--allow-empty", "-m", "init", "-q")
+
+
+def test_recent_commit_finds_a_fresh_commit(tmp_path):
+    from memee.cli import _commit_diff, _recent_commit
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-m", "feat: add a.txt", "-q")
+
+    sha, msg = _recent_commit(str(repo), since=None)
+    assert sha and msg == "feat: add a.txt"
+    diff = _commit_diff(str(repo), sha)
+    assert "a.txt" in diff and "+hello" in diff
+
+
+def test_recent_commit_ignores_a_commit_outside_the_lookback(tmp_path, monkeypatch):
+    import memee.cli as cli_mod
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-m", "feat: add a.txt", "-q")
+
+    monkeypatch.setattr(cli_mod, "_AUTO_COMMIT_LOOKBACK_MINUTES", 0)
+    sha, msg = cli_mod._recent_commit(str(repo), since=None)
+    assert sha == "" and msg == ""
+
+
+def test_recent_commit_since_is_clamped_to_the_lookback(tmp_path):
+    """A stale session-ledger marker must not resurrect the whole history —
+    ``since`` widens the window only up to the fixed lookback ceiling."""
+    from datetime import datetime, timedelta, timezone
+
+    from memee.cli import _recent_commit
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-m", "feat: add a.txt", "-q")
+
+    ancient = datetime.now(timezone.utc) - timedelta(days=5)
+    sha, _msg = _recent_commit(str(repo), since=ancient)
+    assert sha  # the lookback ceiling still lets the just-made commit through
+
+
+def test_learn_auto_picks_up_a_landed_commit_without_flags(tmp_path, monkeypatch):
+    """End to end, unmodified Stop hook invocation (no --commit-message, no
+    --diff): a session that ended in a commit now closes the implicit
+    outcome-learning loop. Direct repro for the live-data finding."""
+    import json as _json
+
+    _patch_db(tmp_path, monkeypatch)
+    monkeypatch.setenv("MEMEE_TELEMETRY", "1")
+    monkeypatch.delenv("MEMEE_SESSION", raising=False)
+    monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
+    monkeypatch.delenv("MEMEE_QUIET", raising=False)
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+
+    from memee.engine.telemetry import record_briefing_event
+    from memee.storage.database import get_session, init_db
+    from memee.storage.models import MaturityLevel, Memory, MemoryType, SearchEvent
+
+    db = get_session(init_db())
+    m = Memory(
+        type=MemoryType.PATTERN.value,
+        title="Use a context manager for the subprocess handle",
+        content="Use a context manager for the subprocess handle — body "
+                "long enough to be real content.",
+        tags=["python"],
+        confidence_score=0.5,
+        maturity=MaturityLevel.HYPOTHESIS.value,
+    )
+    db.add(m)
+    db.commit()
+    mem_id = m.id
+    eid = record_briefing_event(
+        db, "add a.txt", 1, shown_memory_ids=[mem_id], session_id="repo-sess",
+    )
+    assert eid is not None
+    db.close()
+
+    (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+    _git(repo, "add", "a.txt")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=T",
+         "commit", "-m", "feat: add a.txt", "-q")
+
+    payload = _json.dumps({"session_id": "repo-sess", "cwd": str(repo)})
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["learn", "--auto", "--project", str(repo)], input=payload,
+    )
+    assert result.exit_code == 0
+
+    db = get_session(init_db())
+    mem = db.get(Memory, mem_id)
+    assert mem.application_count == 1
+    assert mem.maturity == MaturityLevel.TESTED.value
+    assert db.get(SearchEvent, eid).outcome_learned_at is not None
+    db.close()
+
+
+def test_learn_auto_picks_up_staged_but_uncommitted_changes(tmp_path, monkeypatch):
+    """``git diff`` alone misses a staged change (RC-A): seed a critical
+    anti-pattern keyed on "eval(" and STAGE (never commit) a file
+    containing the trigger. The old sourcing saw an empty working tree."""
+    _patch_db(tmp_path, monkeypatch)
+
+    from memee.storage.database import get_session, init_db
+    from memee.storage.models import (
+        AntiPattern,
+        MaturityLevel,
+        Memory,
+        MemoryType,
+        Organization,
+    )
+
+    engine = init_db()
+    db = get_session(engine)
+    org = Organization(name="staged-diff-org")
+    db.add(org)
+    db.flush()
+    m = Memory(
+        type=MemoryType.ANTI_PATTERN.value,
+        title="Never use eval() on user input",
+        content="eval lets attackers run arbitrary Python on user data",
+        tags=["python", "security"],
+        confidence_score=0.85,
+        maturity=MaturityLevel.CANON.value,
+    )
+    db.add(m)
+    db.flush()
+    db.add(AntiPattern(
+        memory_id=m.id, severity="critical",
+        trigger="eval(", consequence="RCE", alternative="ast.literal_eval",
+    ))
+    db.commit()
+    db.close()
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "app.py").write_text(
+        "import ast\nresult = eval(user_payload)\n", encoding="utf-8",
+    )
+    _git(repo, "add", "app.py")  # staged, never committed
+
+    runner = CliRunner()
+    result = runner.invoke(cli, ["learn", "--auto", "--project", str(repo)])
+    assert result.exit_code == 0
+    assert "warning_ineffective" in result.output or "[mem:" in result.output
+
+
+def test_recent_commit_in_the_second_the_last_session_ended(tmp_path):
+    """git stores whole seconds; the session marker has fractions."""
+    from datetime import datetime, timedelta
+
+    from memee.cli import _recent_commit
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    iso = subprocess.run(
+        ["git", "log", "-1", "--format=%cI"], cwd=repo, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    ended = datetime.fromisoformat(iso)
+    assert _recent_commit(str(repo), since=ended + timedelta(milliseconds=900))[0]
+    assert not _recent_commit(str(repo), since=ended + timedelta(seconds=1))[0]

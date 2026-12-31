@@ -32,9 +32,53 @@ from memee.storage.models import (
     Memory,
     MemoryConnection,
     MemoryType,
-    Project,
     ProjectMemory,
 )
+# v2.4.21 staging (plan 4.4): CLAUDE.md injection is a read surface like
+# any other. Layer-1-style search paths inherit the filter from
+# ``search_memories``; the hand-built queries below say it themselves.
+from memee.storage.staging import active_clause as _active_clause
+
+
+def _sharing_filters(session):
+    """F1 realm+sensitivity clauses for the cross-agent briefing.
+
+    The briefing is knowledge one agent hands another, so the hand-built
+    query branches (the search-routed branches inherit the same filter from
+    ``search_memories``) apply the default sharing profile: professional +
+    project realms only, sensitivity capped at ``internal``. No-op until
+    ``storage.realms`` lands. Greppable via ``realm_filter``.
+    """
+    from memee.engine.realm_filter import sharing_filters
+
+    return sharing_filters(session, scope="all-agents")
+
+# Plain-language names for maturity levels, for non-technical readers. Opt-in
+# via MEMEE_BASIC_LANGUAGE so the default briefing (and every test asserting on
+# the technical vocabulary) keeps the canon/validated/tested ladder verbatim.
+# Internal surfaces (memee status, --json) never route through here.
+_MATURITY_PLAIN = {
+    "canon": "proven",
+    "validated": "confirmed",
+    "tested": "tried once",
+    "hypothesis": "new idea",
+    "deprecated": "retired",
+}
+
+_BASIC_LANGUAGE_ENV = "MEMEE_BASIC_LANGUAGE"
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def _basic_language_enabled() -> bool:
+    """True when MEMEE_BASIC_LANGUAGE opts into plain-word maturity labels."""
+    return os.environ.get(_BASIC_LANGUAGE_ENV, "").strip().lower() in _TRUTHY
+
+
+def _maturity_label(maturity: str) -> str:
+    """Render a maturity level, mapped to plain words only in basic mode."""
+    if _basic_language_enabled():
+        return _MATURITY_PLAIN.get(maturity, maturity)
+    return maturity
 
 
 def _expand_with_dependencies(
@@ -91,7 +135,9 @@ def _expand_with_dependencies(
         .filter(
             Memory.maturity.in_(
                 [MaturityLevel.CANON.value, MaturityLevel.VALIDATED.value]
-            )
+            ),
+            _active_clause(),
+            *_sharing_filters(session),
         )
         .all()
     )
@@ -156,7 +202,9 @@ def briefing(
     project = None
     if project_path:
         abs_path = str(Path(project_path).resolve())
-        project = session.query(Project).filter_by(path=abs_path).first()
+        from memee.storage.projects import project_at
+
+        project = project_at(session, abs_path)
 
     # Get project stack for matching
     stack_tags = set()
@@ -181,6 +229,9 @@ def briefing(
             memory_type=MemoryType.PATTERN.value,
             limit=max_patterns * 3,
             use_vectors=False,  # briefing is a hot path
+            # F1: briefing is cross-agent — personal withheld by default,
+            # sensitivity capped at internal.
+            max_sensitivity="internal",
         )
         for r in hits:
             m = r["memory"]
@@ -198,6 +249,8 @@ def briefing(
             Memory.maturity.in_(
                 [MaturityLevel.CANON.value, MaturityLevel.VALIDATED.value]
             ),
+            _active_clause(),
+            *_sharing_filters(session),
         ).order_by(Memory.confidence_score.desc())
         for m in pattern_q.limit(max_patterns * 3).all():
             mem_tags = set(m.tags or [])
@@ -226,6 +279,7 @@ def briefing(
         .filter(
             AntiPattern.severity == "critical",
             Memory.maturity != MaturityLevel.DEPRECATED.value,
+            *_sharing_filters(session),
         )
         .order_by(Memory.confidence_score.desc())
     )
@@ -244,6 +298,7 @@ def briefing(
             memory_type=MemoryType.ANTI_PATTERN.value,
             limit=max_warnings * 3,
             use_vectors=False,
+            max_sensitivity="internal",  # F1: cross-agent briefing ceiling
         )
         for r in hits:
             m = r["memory"]
@@ -262,7 +317,11 @@ def briefing(
         ap_q = (
             session.query(Memory, AntiPattern)
             .join(AntiPattern, AntiPattern.memory_id == Memory.id)
-            .filter(Memory.maturity != MaturityLevel.DEPRECATED.value)
+            .filter(
+                Memory.maturity != MaturityLevel.DEPRECATED.value,
+                _active_clause(),
+                *_sharing_filters(session),
+            )
             .order_by(severity_rank, Memory.confidence_score.desc())
         )
         for m, ap in ap_q.limit(max_warnings * 3).all():
@@ -284,6 +343,7 @@ def briefing(
     dec_q = (
         session.query(Memory, Decision)
         .join(Decision, Decision.memory_id == Memory.id)
+        .filter(_active_clause(), *_sharing_filters(session))
     )
     if project:
         dec_q = dec_q.join(ProjectMemory, ProjectMemory.memory_id == Memory.id).filter(
@@ -292,11 +352,30 @@ def briefing(
 
     decisions = dec_q.order_by(Memory.created_at.desc()).limit(max_decisions).all()
 
-    # 4. Stats
-    total_memories = session.query(func.count(Memory.id)).scalar() or 0
-    total_canon = session.query(func.count(Memory.id)).filter(
-        Memory.maturity == MaturityLevel.CANON.value
-    ).scalar() or 0
+    # 4. Stats. This footer is injected into CLAUDE.md, so it must advertise the
+    # in-circulation size of the ACTIVE brain — not staged drafts, not retired
+    # (deprecated) rows, not other brains'. Same scoping the router footer uses.
+    from memee.storage.brains import active_brain
+    from memee.storage.staging import active_clause
+
+    total_memories = (
+        active_brain(
+            session.query(func.count(Memory.id)).filter(
+                active_clause(),
+                Memory.maturity != MaturityLevel.DEPRECATED.value,
+            )
+        ).scalar()
+        or 0
+    )
+    total_canon = (
+        active_brain(
+            session.query(func.count(Memory.id)).filter(
+                active_clause(),
+                Memory.maturity == MaturityLevel.CANON.value,
+            )
+        ).scalar()
+        or 0
+    )
 
     # Format
     return _format_briefing(
@@ -322,7 +401,7 @@ def _format_briefing(
         lines.append("### Must-know patterns:" if not compact else "PATTERNS:")
         for m in patterns:
             conf = f"{m.confidence_score:.0%}"
-            mat = m.maturity
+            mat = _maturity_label(m.maturity)
             lines.append(f"- {m.title} (conf: {conf}, {mat})")
         lines.append("")
 
@@ -366,6 +445,8 @@ def generate_claudemd_section(
     session: Session,
     project_path: str | None = None,
     max_lines: int = 40,
+    include_persona: bool = False,
+    persona_budget: int | None = None,
 ) -> str:
     """Generate a CLAUDE.md section with organizational knowledge.
 
@@ -388,10 +469,39 @@ def generate_claudemd_section(
             continue
         lines.append(line)
 
-    lines.append("")
-    lines.append(f"*Last updated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}*")
+    # The persona is who the user IS, not what the org knows — it belongs
+    # inside the same managed section so `memee inject` stays idempotent (one
+    # start marker, one end marker, replaced whole on every run). Budget-capped
+    # because CLAUDE.md is read on every turn. Never let a persona failure lose
+    # the org knowledge that already rendered.
+    persona_lines: list[str] = []
+    if include_persona:
+        try:
+            from memee.agent_instructions import (
+                PERSONA_INSTRUCTION_TOKEN_BUDGET,
+                persona_is_empty,
+            )
+            from memee.engine.persona import build_persona
 
+            persona_text = build_persona(
+                session,
+                token_budget=persona_budget or PERSONA_INSTRUCTION_TOKEN_BUDGET,
+            )
+            if not persona_is_empty(persona_text):
+                persona_lines = [""] + persona_text.rstrip().split("\n")
+        except Exception:
+            persona_lines = []
+
+    # ``max_lines`` budgets the ORG KNOWLEDGE list — that is what it has always
+    # capped. Truncate that first, then append the persona, so a long knowledge
+    # list can never guillotine the identity block sitting behind it.
     truncated = lines[:max_lines]
+    truncated.extend(persona_lines)
+
+    truncated.append("")
+    truncated.append(
+        f"*Last updated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}*"
+    )
     # Always emit the end marker AFTER any truncation so it survives max_lines.
     truncated.append(MEMEE_END_MARKER)
     return "\n".join(truncated)
@@ -400,6 +510,7 @@ def generate_claudemd_section(
 def inject_claudemd(
     project_path: str,
     session: Session | None = None,
+    include_persona: bool = False,
 ) -> dict:
     """Write organizational knowledge into project's CLAUDE.md.
 
@@ -418,7 +529,9 @@ def inject_claudemd(
         session = get_session(init_db())
 
     abs_path = str(Path(project_path).resolve())
-    section = generate_claudemd_section(session, abs_path)
+    section = generate_claudemd_section(
+        session, abs_path, include_persona=include_persona,
+    )
 
     # Target: .claude/CLAUDE.md in project root (per-project instructions)
     claude_dir = Path(abs_path) / ".claude"

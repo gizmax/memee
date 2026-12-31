@@ -2,7 +2,8 @@
 
 Scans the system for:
 - Database health (size, FTS index, embeddings)
-- AI tools installed (Claude Code, Cursor, Windsurf, Claude Desktop, Ollama)
+- AI tools installed (Claude Code, Cursor, Windsurf, Claude Desktop, Codex CLI,
+  Gemini CLI, Continue, Zed, VS Code, Ollama)
 - MCP configuration status for each tool
 - Team connection status
 - Knowledge health (maturity distribution, stale memories)
@@ -18,7 +19,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import importlib.util
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -38,6 +41,42 @@ class C:
 
 
 # ── AI Tool Registry ──
+#
+# These four are the "classic" clients: all of them keep MCP servers in a
+# JSON file under an ``mcpServers`` object, so one reader and one writer
+# cover the lot. Everything else (Codex CLI's TOML, Continue's YAML, Zed's
+# ``context_servers``, VS Code's ``servers``) lives in ``doctor_clients``
+# and is appended by ``detect_ai_tools`` below.
+#
+# The paths are import-time constants — ``tests/conftest.py`` re-roots the
+# Path values in this list onto a tmp $HOME. Keep every path a plain
+# ``Path`` at the top level of its dict so that shim keeps working.
+
+
+def _appdata() -> Path:
+    """Windows ``%APPDATA%`` (roaming), with a sane fallback."""
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata)
+    return Path.home() / "AppData" / "Roaming"
+
+
+def _app_support(app: str) -> Path:
+    """Per-OS "application support" directory for a desktop app.
+
+    macOS   ``~/Library/Application Support/<app>``
+    Windows ``%APPDATA%/<app>``
+    Linux   ``~/.config/<app>``
+
+    Branching on ``sys.platform`` / ``os.name`` here — at definition time —
+    keeps the rest of doctor free of platform probes.
+    """
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / app
+    if os.name == "nt":
+        return _appdata() / app
+    return Path.home() / ".config" / app
+
 
 AI_TOOLS = [
     {
@@ -54,8 +93,10 @@ AI_TOOLS = [
     {
         "id": "claude_desktop",
         "name": "Claude Desktop",
-        "detect_path": Path.home() / "Library" / "Application Support" / "Claude",
-        "config_path": Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
+        # macOS ~/Library/Application Support/Claude, Windows %APPDATA%/Claude,
+        # Linux ~/.config/Claude (the unofficial builds follow XDG).
+        "detect_path": _app_support("Claude"),
+        "config_path": _app_support("Claude") / "claude_desktop_config.json",
         "config_key": "mcpServers",
         "mcp_entry": {"memee": {"command": "memee", "args": ["serve"]}},
         # Claude Desktop has no hook system — purely MCP-driven.
@@ -64,7 +105,8 @@ AI_TOOLS = [
     {
         "id": "cursor",
         "name": "Cursor",
-        "detect_path": Path.home() / "Library" / "Application Support" / "Cursor",
+        # The app data dir moves per OS; ~/.cursor/mcp.json does not.
+        "detect_path": _app_support("Cursor"),
         "config_path": Path.home() / ".cursor" / "mcp.json",
         "config_key": "mcpServers",
         "mcp_entry": {"memee": {"command": "memee", "args": ["serve"]}},
@@ -75,7 +117,8 @@ AI_TOOLS = [
     {
         "id": "windsurf",
         "name": "Windsurf",
-        "detect_path": Path.home() / "Library" / "Application Support" / "Windsurf",
+        # Same story as Cursor: app dir is per-OS, config path is not.
+        "detect_path": _app_support("Windsurf"),
         "config_path": Path.home() / ".codeium" / "windsurf" / "mcp_config.json",
         "config_key": "mcpServers",
         "mcp_entry": {"memee": {"command": "memee", "args": ["serve"]}},
@@ -575,6 +618,47 @@ def _update_status_for_report() -> dict:
     }
 
 
+# Hook-less clients can only be reached through the MCP protocol text, so
+# the honest question for them is not "configured?" but "does the model there
+# ever call us?". Labels are what ``provenance`` stamps on reads and writes.
+MCP_ONLY_AGENT_LABELS = {
+    "claude_desktop": ("claude-desktop",),
+    "cursor": ("cursor",),
+    "windsurf": ("windsurf",),
+}
+
+
+def mcp_activity(labels: tuple[str, ...], days: int = 30) -> int | None:
+    """Tool calls (reads + writes) stamped with any of ``labels`` in ``days``.
+
+    ``None`` when the DB cannot be read — doctor must never fail on this.
+    """
+    from datetime import datetime, timedelta
+
+    try:
+        from sqlalchemy import func
+
+        from memee.storage.database import get_session, init_db
+        from memee.storage.models import AuditEvent, SearchEvent
+
+        since = datetime.now() - timedelta(days=days)
+        session = get_session(init_db())
+        try:
+            reads = session.query(func.count(SearchEvent.id)).filter(
+                SearchEvent.actor_agent.in_(labels),
+                SearchEvent.created_at >= since,
+            ).scalar() or 0
+            writes = session.query(func.count(AuditEvent.id)).filter(
+                AuditEvent.actor_agent.in_(labels),
+                AuditEvent.ts >= since,
+            ).scalar() or 0
+        finally:
+            session.close()
+        return int(reads) + int(writes)
+    except Exception:
+        return None
+
+
 def detect_ai_tools() -> list[dict]:
     """Scan system for installed AI tools and their MCP config status."""
     from memee.hooks_config import MEMEE_MARK
@@ -595,6 +679,18 @@ def detect_ai_tools() -> list[dict]:
                     config = json.loads(config_path.read_text())
                     servers = config.get(tool["config_key"], {})
                     configured = "memee" in servers
+                    # A stale bare ``command: "memee"`` from an older doctor run
+                    # is present but UNLAUNCHABLE for a client that doesn't have
+                    # memee on its PATH (a `pip install -e` venv). If we'd write
+                    # an absolute path now, flag the entry for a rewrite rather
+                    # than reporting a false "configured" that silently fails.
+                    if configured:
+                        from memee.doctor_clients import resolve_memee_command
+
+                        stored = (servers.get("memee") or {}).get("command")
+                        desired = resolve_memee_command()
+                        if (stored == "memee" and desired != "memee"):
+                            configured = False
                     # Detect Memee-owned hooks by walking the (event → blocks
                     # → hooks) tree looking for our marker. We don't depend on
                     # the exact command string so it survives version bumps.
@@ -631,6 +727,16 @@ def detect_ai_tools() -> list[dict]:
             "hooks_configured": hooks_configured,
         })
 
+    # Extended clients (Codex CLI, Gemini CLI, Continue, Zed, VS Code).
+    # Same row shape, plus ``reason`` / ``manual_hint`` for the cases where
+    # writing the file automatically would lose the user's comments or
+    # duplicate a YAML key. A failure here must never take doctor down.
+    try:
+        from memee.doctor_clients import detect_clients
+        results.extend(detect_clients())
+    except Exception:
+        pass
+
     # CLI tools
     for tool in CLI_TOOLS:
         detected = shutil.which(tool["detect_cmd"]) is not None
@@ -660,11 +766,31 @@ def configure_tool(tool_id: str) -> bool:
     """
     tool_def = next((t for t in AI_TOOLS if t["id"] == tool_id), None)
     if not tool_def:
+        # Extended registry: TOML / YAML / non-``mcpServers`` JSON clients
+        # have their own writers. They report *why* they declined rather
+        # than a bare False, but this function's contract is boolean — the
+        # reason surfaces through ``detect_clients()[…]["reason"]``.
+        from memee.doctor_clients import CLIENT_IDS, configure_client
+
+        if tool_id in CLIENT_IDS:
+            result = configure_client(tool_id)
+            return bool(result["ok"] and result["wrote"])
         return False
 
     config_path = tool_def["config_path"]
     config_key = tool_def["config_key"]
-    mcp_entry = tool_def["mcp_entry"]
+    # Resolve "memee" to an absolute path so a client launched from another
+    # directory (Codex/Cursor/…) with a bare PATH still finds it — a `pip
+    # install -e` venv binary is not globally on PATH. Deep-copy the static
+    # entry first so we never mutate the module-level AI_TOOLS dict.
+    import copy as _copy
+
+    from memee.doctor_clients import resolve_memee_command
+
+    mcp_entry = _copy.deepcopy(tool_def["mcp_entry"])
+    for _srv in mcp_entry.values():
+        if isinstance(_srv, dict) and _srv.get("command") == "memee":
+            _srv["command"] = resolve_memee_command()
 
     # Read existing config or create new
     config = {}
@@ -676,21 +802,24 @@ def configure_tool(tool_id: str) -> bool:
             backup_path = config_path.with_suffix(
                 config_path.suffix + f".bak.{ts}"
             )
+            # COPY, don't move: leave the user's file exactly where their tool
+            # expects it. Moving it aside meant a hand-edited settings.json (a
+            # trailing comma, a // comment) vanished from the live path and the
+            # tool started with no config until the user restored the .bak by
+            # hand. We refuse to clobber invalid JSON, but we must not remove it.
+            import shutil
             try:
-                config_path.replace(backup_path)
+                shutil.copy2(config_path, backup_path)
             except OSError:
-                # If we can't even move it, bail out without overwriting.
-                raise RuntimeError(
-                    f"{config_path} has invalid JSON and could not be backed up: {e}. "
-                    "Fix the syntax manually and rerun."
-                ) from e
+                pass
             print(
-                f"  {C.BYELLOW}!{C.RESET} {config_path.name} had invalid JSON. "
-                f"Backed up to {backup_path.name}."
+                f"  {C.BYELLOW}!{C.RESET} {config_path.name} has invalid JSON — "
+                f"left untouched (copy at {backup_path.name}). Fix the syntax "
+                f"and rerun to configure it."
             )
             raise RuntimeError(
-                f"{config_path} had invalid JSON (backed up to {backup_path}). "
-                "Fix the syntax and rerun `memee doctor`."
+                f"{config_path} has invalid JSON (left in place; copy at "
+                f"{backup_path}). Fix the syntax and rerun."
             ) from e
 
     # Add memee to mcpServers
@@ -728,6 +857,88 @@ def configure_all_detected() -> list[dict]:
     return configured
 
 
+def install_agent_instructions_all(*, dry_run: bool = False) -> list[dict]:
+    """Write the "use Memee" standing instructions into every DETECTED client
+    that reads such a file (e.g. Codex ``AGENTS.md``).
+
+    This is what makes a hookless client actually USE the memory rather than
+    just having the tools available. Safe + idempotent: a marker-fenced block
+    that never touches the user's own prose. Returns one result per client that
+    had a target and changed (or would change, in dry-run)."""
+    from memee.agent_instructions import install_for_client, instruction_targets
+
+    targets = instruction_targets()
+    out: list[dict] = []
+    for tool in detect_ai_tools():
+        if not tool.get("detected") or tool["id"] not in targets:
+            continue
+        res = install_for_client(tool["id"], dry_run=dry_run)
+        if res is not None:
+            res["name"] = tool["name"]
+            out.append(res)
+    return out
+
+
+def install_persona_all(
+    *, dry_run: bool = False, token_budget: int | None = None,
+) -> list[dict]:
+    """Deliver the PERSONA to every detected client and local harness.
+
+    The persona export (``memee persona export``) only helps when someone
+    remembers to paste it. This is the delivery half: the same document, budget-
+    capped for a file that is read on every turn, written as its own
+    marker-fenced block into each agent's instruction file — and into the local
+    harnesses (Osaurus' default-agent systemPrompt) that a cloud-only client
+    registry never sees.
+
+    Harnesses with no safe file surface come back with ``action="mcp-only"`` and
+    the note that names ``memee://persona`` as their path. That is a receipt,
+    not a failure: the persona reaches them over MCP.
+
+    Skipped entirely when the persona has nothing to say yet (fresh install, no
+    profile, no canon) — writing an empty identity into five files is noise.
+    """
+    from memee.agent_instructions import (
+        detect_local_harnesses,
+        install_persona_for_client,
+        install_persona_for_harness,
+        instruction_targets,
+        persona_is_empty,
+        render_persona,
+    )
+
+    try:
+        persona_text = render_persona(token_budget=token_budget)
+    except Exception:
+        return []
+    if persona_is_empty(persona_text):
+        return []
+
+    targets = instruction_targets()
+    out: list[dict] = []
+    for tool in detect_ai_tools():
+        if not tool.get("detected") or tool["id"] not in targets:
+            continue
+        res = install_persona_for_client(
+            tool["id"], persona_text, dry_run=dry_run
+        )
+        if res is not None:
+            res["name"] = tool["name"]
+            out.append(res)
+
+    for row in detect_local_harnesses():
+        if not row["detected"]:
+            continue
+        if row["kind"] == "json_prompt" and not row["can_auto_fix"]:
+            continue
+        res = install_persona_for_harness(
+            row["id"], persona_text, dry_run=dry_run
+        )
+        if res is not None:
+            out.append(res)
+    return out
+
+
 def install_hooks_for(tool_id: str, *, dry_run: bool = False) -> dict | None:
     """Install Memee hooks into the named tool's settings.json.
 
@@ -751,6 +962,20 @@ def uninstall_hooks_for(tool_id: str, *, dry_run: bool = False) -> dict | None:
     if not tool_def or not tool_def.get("supports_hooks"):
         return None
     return uninstall_hooks_for_tool(tool_def["config_path"], dry_run=dry_run)
+
+
+def _hook_job(command: str) -> str:
+    """What a Memee hook command does: ``brief``, ``learn --auto``, …"""
+    if "memee-hook-brief" in command:
+        return "brief"
+    words = command.split()
+    for i, word in enumerate(words):
+        if word.strip("'\"").rsplit("/", 1)[-1] == "memee" and i + 1 < len(words):
+            job = words[i + 1]
+            if job == "learn":
+                job += next((f" {w}" for w in words[i + 2:] if w.startswith("--")), "")
+            return job
+    return command
 
 
 def detect_duplicate_memee_hooks() -> list[dict]:
@@ -792,7 +1017,7 @@ def detect_duplicate_memee_hooks() -> list[dict]:
         for event, blocks in hooks_root.items():
             if not isinstance(blocks, list):
                 continue
-            count = 0
+            jobs: dict[str, int] = {}
             for block in blocks:
                 if not isinstance(block, dict):
                     continue
@@ -801,9 +1026,13 @@ def detect_duplicate_memee_hooks() -> list[dict]:
                     continue
                 for entry in inner:
                     if _is_memee_entry(entry):
-                        count += 1
-            if count > 1:
-                events_with_dupes[event] = count
+                        job = _hook_job(entry.get("command") or "")
+                        jobs[job] = jobs.get(job, 0) + 1
+            # Two different jobs on one event (a brief and a catch-up) are
+            # not a duplicate; the same job twice is.
+            extra = sum(n - 1 for n in jobs.values())
+            if extra:
+                events_with_dupes[event] = extra + 1
 
         if events_with_dupes:
             total_extra = sum(c - 1 for c in events_with_dupes.values())
@@ -951,7 +1180,8 @@ def run_smoke_probe() -> dict:
         t0 = time.perf_counter()
         try:
             from memee.engine.router import smart_briefing
-            brief = smart_briefing(session, task="doctor smoke probe", token_budget=200)
+            brief = smart_briefing(session, task="doctor smoke probe", token_budget=200,
+                                   select="off")
             if not brief or not isinstance(brief, str):
                 steps.append({
                     "name": "brief",
@@ -1006,7 +1236,7 @@ def get_dep_manifest() -> dict:
           "sqlite":       {"present": True, "version": "3.45.0"},
           "fts5":         {"present": True, "note": "stdlib"},
           "numpy":        {"present": True, "version": "...", "optional": True},
-          "embeddings":   {"present": True, "version": "...", "optional": True, "note": "all-MiniLM-L6-v2 local"},
+          "embeddings":   {"present": True, "version": "...", "optional": True, "note": "Qwen3-Embedding-0.6B @256 (config-driven), local"},
           "reranker":     {"present": False, "optional": True, "note": "cross-encoder, opt-in"},
         }
 
@@ -1061,7 +1291,7 @@ def get_dep_manifest() -> dict:
             "present": True,
             "version": getattr(_st, "__version__", "unknown"),
             "optional": True,
-            "note": "all-MiniLM-L6-v2 local, no API keys",
+            "note": "Qwen3-Embedding-0.6B @256 (config-driven), local, no API keys",
         }
     except Exception:
         manifest["embeddings"] = {
@@ -1102,6 +1332,52 @@ def get_rerank_health() -> dict:
         return rerank_status()
     except Exception as e:
         return {"error": str(e), "enabled": False}
+
+
+def get_schedule_health() -> dict:
+    """Is the nightly ``memee dream`` pass actually scheduled?
+
+    Doctor used to count stale hypotheses and suggest "run memee dream",
+    which puts the work back on the human every night. The real question
+    is whether a scheduler runs it, so that is what we probe. Degrades to
+    ``{"error": ...}`` rather than breaking the report.
+    """
+    try:
+        from memee.scheduling import dream_schedule_status
+        return dream_schedule_status()
+    except Exception as e:
+        return {"error": str(e), "installed": False, "supported": False}
+
+
+def get_connector_health() -> dict:
+    """Is the remote connector (Claude / ChatGPT app path) set up?
+
+    Wraps :func:`memee.connector.connector_status` so the report layer
+    stays free of connector imports and a probe failure degrades to
+    ``{"error": ...}`` instead of breaking ``memee doctor``. Answers the
+    three questions the audit cared about: is the server LaunchAgent
+    loaded, is the Tailscale Funnel open, has anyone actually authorized.
+    """
+    try:
+        from memee.connector import connector_status
+        return connector_status()
+    except Exception as e:
+        return {"error": str(e), "installed": False, "supported": False}
+
+
+def get_permission_health() -> dict:
+    """File-permission and guard hygiene (:mod:`memee.perms`): secret-bearing
+    LaunchAgent plists wider than 0600, path-secret still on next to OAuth,
+    logs / credential files under ``~/.memee`` readable by others.
+
+    Read-only — doctor reports, it never chmods. Messages carry file names,
+    key names and modes only, never a secret value.
+    """
+    try:
+        from memee.perms import scan_permission_issues
+        return {"issues": scan_permission_issues()}
+    except Exception as e:  # never break doctor over a probe
+        return {"issues": [], "error": str(e)}
 
 
 def get_db_health() -> dict:
@@ -1191,6 +1467,7 @@ def run_doctor(
     uninstall_hooks: bool = False,
     dry_run: bool = False,
     skip_install_fix: bool = False,
+    fix_schedule: bool = False,
 ) -> dict:
     """Run full health check and return results.
 
@@ -1209,12 +1486,27 @@ def run_doctor(
             user declines the interactive prompt or passes
             ``--ignore-multi-install``. The detection itself still runs so
             the report shows the warning.
+        fix_schedule: when True, install the nightly ``memee dream``
+            schedule if it is missing. Off by default and *not* covered by
+            ``auto_fix``: writing a LaunchAgent / crontab entry is a
+            standing change to the user's machine, not a config repair, so
+            it stays behind an explicit opt-in (``--fix-schedule``).
     """
+    from memee.agent_instructions import detect_local_harnesses
+
     results = {
         "tools": detect_ai_tools(),
+        # Local model runners (Osaurus, oMLX, Ollama). Reported always, not
+        # only under --fix: a harness with no file surface still has a path to
+        # the memory (``memee://persona`` over MCP), and the user can only take
+        # it if doctor says so.
+        "local_harnesses": detect_local_harnesses(),
         "database": get_db_health(),
         "knowledge": get_knowledge_health(),
         "rerank": get_rerank_health(),
+        "schedule": get_schedule_health(),
+        "connector": get_connector_health(),
+        "permissions": get_permission_health(),
         "installs": get_install_health(),
         "update": _update_status_for_report(),
         "issues": [],
@@ -1269,6 +1561,26 @@ def run_doctor(
                 "tool_id": tool["id"],
                 "message": f"{tool['name']} is installed but Memee is not configured",
             })
+        elif tool["detected"] and not tool["configured"] and tool.get("manual_hint"):
+            # Detected, unconfigured, and doctor refused to write it. Still an
+            # issue — otherwise the report would end in "ALL HEALTHY" while a
+            # client sits there unwired.
+            results["issues"].append({
+                "type": "tool_manual_config",
+                "tool": tool["name"],
+                "tool_id": tool["id"],
+                "message": (
+                    f"{tool['name']} needs a manual MCP entry: "
+                    f"{tool.get('reason') or 'see the snippet above'}"
+                ),
+            })
+
+    for perm in (results.get("permissions") or {}).get("issues", []):
+        results["issues"].append({
+            "type": perm["type"],
+            "path": perm.get("path", ""),
+            "message": perm["message"],
+        })
 
     db = results["database"]
     if not db["exists"]:
@@ -1278,17 +1590,50 @@ def run_doctor(
         })
     elif db["memories"] > 0 and db["embedded"] < db["memories"]:
         missing = db["memories"] - db["embedded"]
-        results["issues"].append({
-            "type": "missing_embeddings",
-            "message": f"{missing} memories without embeddings. Run: memee embed",
-        })
+        # Without the model `memee embed` can do nothing, and word search is
+        # the plain install's normal state, not an issue.
+        if importlib.util.find_spec("sentence_transformers") is not None:
+            results["issues"].append({
+                "type": "missing_embeddings",
+                "message": f"{missing} memories without embeddings. Run: memee embed",
+            })
+
+    # Scheduling: the dream/aging engines only pay off when something
+    # runs them. Before v2.4.19 doctor reported the symptom (stale
+    # hypotheses) and told the user to run a command by hand every night.
+    # Now the symptom is attributed to its cause — a missing schedule —
+    # and the fix is one command, optionally applied by --fix-schedule.
+    sched = results.get("schedule") or {}
+    scheduled = bool(sched.get("installed"))
+    if (
+        fix_schedule
+        and not scheduled
+        and sched.get("supported")
+        and not dry_run
+    ):
+        try:
+            from memee.scheduling import install_dream_schedule
+            outcome = install_dream_schedule()
+        except Exception as e:
+            outcome = {"ok": False, "message": str(e)}
+        results["schedule"]["fix_outcome"] = outcome
+        if outcome.get("ok"):
+            results["fixed"].append("dream_schedule")
+            results["schedule"]["installed"] = True
+            results["schedule"]["schedule"] = outcome.get("schedule", "")
+            scheduled = True
 
     kh = results["knowledge"]
     if not kh.get("empty") and not kh.get("error"):
-        if kh.get("stale_hypotheses", 0) > 10:
+        if kh.get("stale_hypotheses", 0) > 10 and not scheduled:
             results["issues"].append({
-                "type": "stale_knowledge",
-                "message": f"{kh['stale_hypotheses']} unvalidated hypotheses. Consider running: memee dream",
+                "type": "dream_not_scheduled",
+                "message": (
+                    f"{kh['stale_hypotheses']} unvalidated hypotheses and no "
+                    f"nightly dream scheduled. Fix: memee dream-schedule install"
+                    + ("" if sched.get("supported") else
+                       " (unsupported platform — run `memee dream` manually)")
+                ),
             })
 
     # Auto-fix tool configs if requested
@@ -1340,6 +1685,25 @@ def run_doctor(
         # Re-detect after MCP fixes so "claude_code" appears configured
         # before we lay hooks on top. Same data structure either way.
         results["hooks"] = install_hooks_all(dry_run=dry_run)
+
+    # Standing "use Memee" instructions for hookless clients (Codex AGENTS.md, …)
+    # — the lever that turns "tools available" into "tools actually used". Safe,
+    # idempotent, marker-fenced; honours auto_fix/dry_run. Not on the uninstall
+    # path (that's a teardown, not a wiring pass).
+    if auto_fix and not uninstall_hooks:
+        try:
+            results["agent_instructions"] = install_agent_instructions_all(
+                dry_run=dry_run
+            )
+        except Exception:
+            results["agent_instructions"] = []
+        # …and the persona: who the user IS, so a fresh agent (a local model
+        # especially) starts the first turn already knowing them. Same marker
+        # discipline, its own marker pair, budget-capped for a per-turn file.
+        try:
+            results["persona"] = install_persona_all(dry_run=dry_run)
+        except Exception:
+            results["persona"] = []
 
     return results
 
@@ -1521,6 +1885,11 @@ def print_doctor_report(results: dict):
     # AI Tools
     print(f"\n  {C.BOLD}AI Tools:{C.RESET}")
     mcp_tool_ids = {t["id"] for t in AI_TOOLS}
+    try:
+        from memee.doctor_clients import CLIENT_IDS
+        mcp_tool_ids |= CLIENT_IDS
+    except Exception:
+        pass
     any_mcp_detected = False
     for tool in results["tools"]:
         if tool["configured"]:
@@ -1549,12 +1918,91 @@ def print_doctor_report(results: dict):
             # Be honest about why some tools don't get the full automatic
             # experience: their config file has no harness-level hooks block.
             status += f" {C.DIM}(MCP only — client has no hooks){C.RESET}"
+            # …and whether the model there actually uses the connection.
+            # Claude Desktop had Memee wired for weeks and called it 0 times:
+            # "configured" was true and useless.
+            if tool["configured"] and tool["id"] in MCP_ONLY_AGENT_LABELS:
+                calls = mcp_activity(MCP_ONLY_AGENT_LABELS[tool["id"]])
+                if calls == 0:
+                    status += (
+                        f" {C.BYELLOW}0 tool calls in 30 d{C.RESET}"
+                        f"{C.DIM} — the model there never asks Memee; put the "
+                        f"protocol into the app's Preferences / project "
+                        f"instructions{C.RESET}"
+                    )
+                elif calls:
+                    status += f" {C.DIM}{calls} tool calls in 30 d{C.RESET}"
+
+        # Extended clients explain themselves when doctor declined to write
+        # (comments in the JSON, an existing mcpServers: block, bad syntax).
+        if tool.get("reason") and not tool["configured"]:
+            status += f" {C.DIM}— {tool['reason']}{C.RESET}"
 
         config_hint = ""
         if tool.get("config_path") and tool["configured"]:
             config_hint = f"  {C.DIM}{tool['config_path']}{C.RESET}"
 
         print(f"    {icon} {tool['name']:<18s} {status}{config_hint}")
+
+    # Paste-ready snippets for clients doctor deliberately did not write to,
+    # plus the Codex AGENTS.md nudge. This is the whole value of refusing to
+    # write: the user still gets a two-second fix, minus the mangled file.
+    manual = [t for t in results["tools"] if t.get("manual_hint")]
+    if manual:
+        print(f"\n  {C.BOLD}Manual setup:{C.RESET}")
+        for tool in manual:
+            print(f"    {C.YELLOW}!{C.RESET} {tool['name']} — {tool.get('config_path', '')}")
+            for line in tool["manual_hint"].rstrip().splitlines():
+                print(f"        {C.BCYAN}{line}{C.RESET}")
+
+    # Standing "use Memee" instructions written during run_doctor (a hookless
+    # client only USES the memory when a standing instruction tells it to).
+    changed = [
+        r for r in (results.get("agent_instructions") or [])
+        if r.get("action") not in (None, "unchanged")
+    ]
+    if changed:
+        print(f"\n  {C.BOLD}Agent instructions (so they USE the memory):{C.RESET}")
+        for r in changed:
+            mark = C.DIM + "(dry run) " + C.RESET if not r.get("wrote") else ""
+            print(f"    {C.GREEN}✓{C.RESET} {r['name']:<18s} {mark}{r['action']} "
+                  f"{C.DIM}{r['path']}{C.RESET}")
+
+    # Local model runners. A local model is the case the persona was built for:
+    # a fresh model on your own box that knows nothing about you.
+    harnesses = [h for h in (results.get("local_harnesses") or []) if h["detected"]]
+    if harnesses:
+        print(f"\n  {C.BOLD}Local model runners:{C.RESET}")
+        for h in harnesses:
+            if h["kind"] == "json_prompt":
+                where = h["config_path"] if h["can_auto_fix"] else "(no config yet)"
+                print(f"    {C.GREEN}✓{C.RESET} {h['name']:<12s} "
+                      f"persona goes in {C.DIM}{where}{C.RESET}")
+            else:
+                print(f"    {C.YELLOW}!{C.RESET} {h['name']:<12s} "
+                      f"MCP only — read {C.BCYAN}memee://persona{C.RESET}")
+            if h.get("note"):
+                print(f"        {C.DIM}{h['note']}{C.RESET}")
+
+    # The persona — who the user is — delivered to each agent that reads a
+    # file, plus a line for every harness whose path is MCP instead.
+    persona_rows = [
+        r for r in (results.get("persona") or [])
+        if r.get("action") not in (None, "unchanged")
+    ]
+    if persona_rows:
+        print(f"\n  {C.BOLD}Persona (so they know WHO you are):{C.RESET}")
+        for r in persona_rows:
+            name = r.get("name", r.get("client_id", ""))
+            if r.get("action") == "mcp-only":
+                print(f"    {C.YELLOW}!{C.RESET} {name:<18s} MCP only — "
+                      f"read {C.BCYAN}memee://persona{C.RESET}")
+                if r.get("note"):
+                    print(f"        {C.DIM}{r['note']}{C.RESET}")
+                continue
+            mark = C.DIM + "(dry run) " + C.RESET if not r.get("wrote") else ""
+            print(f"    {C.GREEN}✓{C.RESET} {name:<18s} {mark}{r['action']} "
+                  f"{C.DIM}{r.get('path', '')}{C.RESET}")
 
     # Duplicate Memee hooks warning (v2.4.7). Prints whenever the scan
     # found at least one unmarked Memee entry shadowing a marked one.
@@ -1652,9 +2100,11 @@ def print_doctor_report(results: dict):
         )
         print(f"      {C.BOLD}Run:{C.RESET} pipx upgrade memee")
     elif upd.get("latest"):
+        same = upd.get("current") == upd["latest"]
         print(
-            f"    {C.GREEN}✓{C.RESET} up to date "
-            f"({upd.get('current')} = latest on PyPI)"
+            f"    {C.GREEN}✓{C.RESET} "
+            + (f"up to date ({upd['latest']} = latest on PyPI)" if same
+               else f"{upd.get('current')}, newer than PyPI ({upd['latest']})")
         )
     else:
         print(
@@ -1675,6 +2125,76 @@ def print_doctor_report(results: dict):
             print(f"    {C.YELLOW}!{C.RESET} {stale} unvalidated hypotheses (run: memee dream)")
         else:
             print(f"    {C.GREEN}✓{C.RESET} Stale hypotheses: {stale}")
+
+    # Nightly dream schedule. The engine that promotes hypotheses to canon
+    # is only as good as its cadence — say plainly whether anything runs it.
+    sched = results.get("schedule") or {}
+    print(f"\n  {C.BOLD}Nightly dream:{C.RESET}")
+    if sched.get("error"):
+        print(f"    {C.DIM}-{C.RESET} status unavailable ({sched['error']})")
+    elif not sched.get("supported"):
+        print(
+            f"    {C.DIM}-{C.RESET} scheduling unsupported on "
+            f"{sched.get('platform', '?')} — run `memee dream` manually"
+        )
+    elif sched.get("installed"):
+        when = sched.get("schedule") or "?"
+        if sched.get("loaded", True):
+            print(f"    {C.GREEN}✓{C.RESET} scheduled daily at {when}")
+        else:
+            print(
+                f"    {C.YELLOW}!{C.RESET} scheduled at {when} but launchd has "
+                f"not loaded it (loads on next login)"
+            )
+        print(f"    {C.DIM}log: {sched.get('log', '')}{C.RESET}")
+    else:
+        print(f"    {C.YELLOW}!{C.RESET} not scheduled — dream never runs on its own")
+        print(f"      {C.BOLD}Run:{C.RESET} memee dream-schedule install")
+
+    # Remote connector. The path that lets the Claude / ChatGPT app on a
+    # phone reach this Memee. Doctor used to be silent about it, so a user
+    # who never set it up had no signal that the whole mobile story was
+    # off. Say plainly whether the server is loaded, the Funnel is open,
+    # and anyone has authorized.
+    conn = results.get("connector") or {}
+    print(f"\n  {C.BOLD}Remote connector (Claude / ChatGPT app):{C.RESET}")
+    if conn.get("error"):
+        print(f"    {C.DIM}-{C.RESET} status unavailable ({conn['error']})")
+    elif not conn.get("supported"):
+        print(
+            f"    {C.DIM}-{C.RESET} connector is macOS-only for now "
+            f"({conn.get('platform', '?')})"
+        )
+    elif conn.get("installed"):
+        if conn.get("loaded"):
+            print(f"    {C.GREEN}✓{C.RESET} server running (LaunchAgent loaded)")
+        else:
+            print(
+                f"    {C.YELLOW}!{C.RESET} server configured but not loaded "
+                f"(loads on next login)"
+            )
+        if conn.get("funnel"):
+            print(f"    {C.GREEN}✓{C.RESET} Tailscale Funnel open")
+        else:
+            print(
+                f"    {C.YELLOW}!{C.RESET} Funnel not open "
+                f"(run: memee connector up)"
+            )
+        if conn.get("authorized"):
+            print(f"    {C.GREEN}✓{C.RESET} authorized (an app has connected)")
+        else:
+            print(
+                f"    {C.DIM}-{C.RESET} not authorized yet — approve in the app "
+                f"with your owner code (memee connector code)"
+            )
+        if conn.get("url"):
+            print(f"    {C.DIM}URL: {conn['url']}{C.RESET}")
+    else:
+        print(
+            f"    {C.YELLOW}!{C.RESET} not set up — use Memee from the Claude "
+            f"app on your phone with:"
+        )
+        print(f"      {C.BOLD}Run:{C.RESET} memee connector up")
 
     # End-to-end smoke probe (v2.2.5, opt-in via --smoke)
     smoke = results.get("smoke")
@@ -1717,13 +2237,48 @@ def print_doctor_report(results: dict):
                     f"    {C.GREEN}✓{C.RESET} Removed the shadowing memee "
                     f"install. Open a new shell (or run `hash -r`) to refresh PATH."
                 )
+            elif name == "dream_schedule":
+                when = (results.get("schedule") or {}).get("schedule") or "03:30"
+                print(
+                    f"    {C.GREEN}✓{C.RESET} Nightly dream scheduled at {when}."
+                )
             else:
                 print(f"    {C.GREEN}✓{C.RESET} {name} configured. Restart to activate.")
+
+    # Honest end-state. A brand-new install with an empty DB and nothing
+    # connected used to print "ALL HEALTHY" — technically true, useless in
+    # practice. Distinguish "healthy and doing something" from "healthy but
+    # empty and unconnected", and always point at the two commands that
+    # turn it into a working product.
+    db_memories = int((results.get("database") or {}).get("memories") or 0)
+    conn = results.get("connector") or {}
+    connected = bool(conn.get("installed"))
+    not_useful = db_memories == 0 and not connected
+
+    def _print_next_steps() -> None:
+        print(f"\n  {C.BOLD}Next steps{C.RESET} — Memee is installed but not yet doing anything:")
+        print(
+            f"    {C.BCYAN}memee pack install starter{C.RESET}"
+            f"   {C.DIM}seed it with ready-made memories{C.RESET}"
+        )
+        print(
+            f"    {C.BCYAN}memee connector up{C.RESET}"
+            f"           {C.DIM}use it from the Claude app on your phone{C.RESET}"
+        )
 
     if issues:
         print(f"\n  {C.BYELLOW}━━━ ISSUES ({len(issues)}) ━━━{C.RESET}")
         for issue in issues:
             print(f"    {C.YELLOW}!{C.RESET} {issue['message']}")
+        if not_useful:
+            _print_next_steps()
+    elif not_useful:
+        print(f"\n  {C.BYELLOW}━━━ HEALTHY, BUT NOT YET USEFUL ━━━{C.RESET}")
+        print(
+            f"    {C.DIM}Everything works, but there are no memories and no "
+            f"connector — so Memee has nothing to remember or serve yet.{C.RESET}"
+        )
+        _print_next_steps()
     else:
         print(f"\n  {C.BGREEN}━━━ ALL HEALTHY ━━━{C.RESET}")
 

@@ -591,16 +591,21 @@ def scenario_synthesis(session: Session, seed: int = 42) -> dict:
 
     connections = stats["connections_created"]
     contradictions = stats["contradictions_found"]
-    boosts = stats["confidence_boosts"]
+    # v2.4.23: this used to be an actual confidence mutation count
+    # ("confidence_boosts"). Dream no longer mutates confidence for
+    # graph-connectivity signal (see dream._count_well_connected_memories);
+    # the same in-graph-density count is still a fair proxy for synthesis
+    # quality, just read-only now.
+    well_connected = stats["well_connected"]
 
     # Score: connections + contradictions weighted
     expected_connections = 200
     expected_contradictions = 10
     conn_score = min(connections / expected_connections, 1.0) * 0.5
     contra_score = min(contradictions / expected_contradictions, 1.0) * 0.3
-    boost_score = min(boosts / 50, 1.0) * 0.2
+    connectivity_score = min(well_connected / 50, 1.0) * 0.2
 
-    quality = conn_score + contra_score + boost_score
+    quality = conn_score + contra_score + connectivity_score
     max_points = 12
     score = quality * max_points
 
@@ -613,7 +618,7 @@ def scenario_synthesis(session: Session, seed: int = 42) -> dict:
             "memories": 300,
             "connections_created": connections,
             "contradictions_found": contradictions,
-            "confidence_boosts": boosts,
+            "well_connected": well_connected,
             "promotions": stats["promotions_applied"],
         },
         "competitor_baseline": {"score": 0, "reason": "No dream mode / graph building"},

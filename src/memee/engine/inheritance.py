@@ -105,9 +105,15 @@ def inherit_memories(
         # Get validated/canon memories from source project only. TESTED is
         # explicitly excluded: "one application" is not strong enough evidence
         # to deliver a memory to a cross-project onboarding channel.
+        from memee.storage.brains import active_brain
+
+        # brain_clause filters on Memory.brain_id, which is in this join — so a
+        # cross-brain ProjectMemory link never reaches the onboarding channel.
         source_links = (
-            session.query(ProjectMemory)
-            .join(Memory, Memory.id == ProjectMemory.memory_id)
+            active_brain(
+                session.query(ProjectMemory)
+                .join(Memory, Memory.id == ProjectMemory.memory_id)
+            )
             .filter(
                 ProjectMemory.project_id == source_project.id,
                 Memory.confidence_score >= min_memory_confidence,

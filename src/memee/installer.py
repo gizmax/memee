@@ -122,21 +122,102 @@ def _progress(label: str, steps: list[str], color: str = C.GREEN):
 
 
 def _ask(prompt: str, options: list[str] | None = None, default: str = "") -> str:
-    """Interactive prompt with options."""
-    if options:
-        print()
-        for i, opt in enumerate(options, 1):
-            marker = f"{C.BCYAN}›{C.RESET}" if i == 1 else " "
-            print(f"  {marker} {C.BOLD}{i}{C.RESET}. {opt}")
-        print()
-        choice = input(f"  {C.DIM}Choose [1-{len(options)}]{C.RESET}: ").strip()
-        idx = int(choice) - 1 if choice.isdigit() else 0
-        return options[min(idx, len(options) - 1)]
-    else:
+    """Interactive prompt with options.
+
+    A non-interactive stdin (CI, a piped ``memee setup``) takes the default —
+    the first option, or ``default`` — rather than raising, mirroring
+    ``_confirm`` / ``_multiselect``. Without this the wizard aborted on its very
+    first prompt when nobody was holding the keyboard.
+    """
+    try:
+        if options:
+            print()
+            for i, opt in enumerate(options, 1):
+                marker = f"{C.BCYAN}›{C.RESET}" if i == 1 else " "
+                print(f"  {marker} {C.BOLD}{i}{C.RESET}. {opt}")
+            print()
+            choice = input(f"  {C.DIM}Choose [1-{len(options)}]{C.RESET}: ").strip()
+            idx = int(choice) - 1 if choice.isdigit() else 0
+            return options[min(idx, len(options) - 1)]
         if default:
             result = input(f"  {prompt} {C.DIM}({default}){C.RESET}: ").strip()
             return result or default
         return input(f"  {prompt}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        if options:
+            return options[0]
+        return default
+
+
+def _confirm(prompt: str, default: bool = True) -> bool:
+    """Yes/no prompt. A bare Enter takes ``default``.
+
+    A non-interactive stdin (CI, a piped setup) also takes the default
+    rather than raising — the wizard must not die because nobody is
+    holding the keyboard.
+    """
+    suffix = "Y/n" if default else "y/N"
+    try:
+        answer = input(f"  {prompt} {C.DIM}[{suffix}]{C.RESET}: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return default
+    if not answer:
+        return default
+    return answer in ("y", "yes")
+
+
+def _schedule_dream_step(dry_run: bool = False) -> dict:
+    """Wizard step: offer to schedule the nightly ``memee dream`` pass.
+
+    Dream is what turns recorded lines into a maturing canon — it
+    propagates, connects, resolves contradictions, and promotes. Nothing
+    ran it automatically before v2.4.19, so an unattended Memee slowly
+    filled with hypotheses nobody ever graduated. Default is yes.
+
+    Returns the scheduling result dict (``{}`` when declined or skipped).
+    Never raises: a scheduler that refuses must not abort onboarding.
+    """
+    from memee import scheduling
+
+    status = scheduling.dream_schedule_status()
+    if not status.get("supported"):
+        print(f"  {C.DIM}-{C.RESET} Nightly dream: manual on this platform "
+              f"({status.get('platform')}) — run `memee dream` when convenient.")
+        return {}
+
+    if status.get("installed"):
+        print(
+            f"  {C.GREEN}✓{C.RESET} Nightly dream already scheduled at "
+            f"{status.get('schedule') or '?'}"
+        )
+        return {**status, "ok": True}
+
+    print("  Dream is the nightly pass that propagates patterns across projects,")
+    print("  connects related memories, resolves contradictions, and promotes")
+    print("  what has earned it. Without it, memories stay hypotheses.")
+    print()
+    if not _confirm("Schedule it nightly at 03:30?", default=True):
+        print(f"  {C.DIM}-{C.RESET} Skipped. Enable later: "
+              f"{C.BCYAN}memee dream-schedule install{C.RESET}")
+        return {}
+
+    if dry_run:
+        print(f"  {C.DIM}(dry run — would install the 03:30 schedule){C.RESET}")
+        return {"ok": True, "dry_run": True, "schedule": "03:30"}
+
+    try:
+        result = scheduling.install_dream_schedule()
+    except Exception as exc:  # noqa: BLE001 — onboarding must survive this
+        print(f"  {C.YELLOW}!{C.RESET} Could not schedule dream: {exc}")
+        return {}
+
+    if result.get("ok"):
+        print(f"  {C.GREEN}✓{C.RESET} {result.get('message', 'scheduled')}")
+    else:
+        print(f"  {C.YELLOW}!{C.RESET} {result.get('message', 'not scheduled')}")
+    return result
 
 
 def _section(title: str, color: str = C.BCYAN):
@@ -147,7 +228,19 @@ def _section(title: str, color: str = C.BCYAN):
 
 
 def run_setup():
-    """Main setup wizard."""
+    """First-run onboarding wizard.
+
+    Three steps, in the order a new user thinks about them:
+      1. Which edition — Memee (personal) or Memee Pro (company).
+      2. Wire up every AI agent on this machine (Claude, Codex, … + the
+         phone/app connector, and how Grok / local models fit).
+      3. Which categories of memory to keep across those agents, and how
+         private the personal one stays.
+
+    The classic developer/team flows (``_setup_solo`` / ``_setup_team_lead`` /
+    ``_setup_join`` / ``_setup_basic``) still exist and are reachable, but the
+    default first run is this hub onboarding.
+    """
     _clear()
     print(LOGO)
     print(TAGLINE)
@@ -156,27 +249,256 @@ def run_setup():
     _box([
         f"{C.BOLD}Welcome to Memee{C.RESET}",
         "",
-        "Institutional memory for AI agent teams.",
-        "Cross-project • Cross-model • Self-improving",
+        "One memory, shared across every AI agent you use.",
+        "On your machine. Under your control.",
         "",
-        f"{C.DIM}Let's get you set up in 60 seconds.{C.RESET}",
+        f"{C.DIM}Three quick steps: edition · your agents · what to remember.{C.RESET}",
     ], color=C.G3)
 
-    # ── Step 1: Mode ──
-    _section("STEP 1: Choose your setup")
+    # ── Step 1: Edition ──
+    edition = _choose_edition()
 
-    mode = _ask("How will you use Memee?", [
-        f"{C.BGREEN}Solo developer{C.RESET} — just me and my AI models (free)",
-        f"{C.BYELLOW}Team member{C.RESET} — join an existing team",
-        f"{C.BMAGENTA}Team lead{C.RESET} — set up a new team server",
-    ])
-
-    if "Solo" in mode:
-        _setup_solo()
-    elif "join" in mode:
-        _setup_join()
-    else:
+    # A company that wants to share notes in a team
+    # continues into the existing team-lead flow after picking Pro. Everyone
+    # else — personal users and Pro admins onboarding just this machine —
+    # goes through agents + categories.
+    if edition == "pro" and _confirm(
+        "Do you want to share notes with a team?", default=False
+    ):
+        _persist_onboarding_policy("pro", ["professional", "project"], False)
         _setup_team_lead()
+        return
+
+    # ── Step 2: Agents ──
+    agents = _configure_all_agents()
+
+    # ── Step 3: Categories / realms ──
+    realms, share_personal = _choose_categories(edition)
+    _persist_onboarding_policy(edition, realms, share_personal)
+
+    # Reach: phone/app connector, then the nightly maturation pass.
+    _section("STEP 4: Your memory on your phone (optional)")
+    _connector_step(dry_run=bool(SETUP_FLAGS.get("dry_run")))
+    _schedule_dream_step(dry_run=bool(SETUP_FLAGS.get("dry_run")))
+
+    _print_onboarding_done(edition, agents, realms)
+
+
+def _choose_edition() -> str:
+    """Step 1 — Memee (personal) vs Memee Pro (company). Returns the key."""
+    _section("STEP 1: Which Memee")
+    choice = _ask("Who is this Memee for?", [
+        f"{C.BGREEN}Memee{C.RESET} — just me (free, all realms, personal stays private)",
+        f"{C.BMAGENTA}Memee Pro{C.RESET} — my company (team canon, personal realm off)",
+    ])
+    return "pro" if "Pro" in choice else "personal"
+
+
+def _configure_all_agents() -> dict:
+    """Step 2 — detect and wire every AI agent on the machine.
+
+    Reuses doctor's detect/configure/hooks (the command is resolved to an
+    absolute path, so a venv install works from any client). Also explains the
+    two things doctor can't auto-do: the phone/app connector (handled next) and
+    Grok / local models, which ride inside an MCP-client harness rather than
+    connecting directly. Returns ``{"configured": [...], "hooked": [...]}``.
+    """
+    _section("STEP 2: Connect your agents")
+    from memee.doctor import configure_tool, detect_ai_tools, install_hooks_for
+
+    dry_run = bool(SETUP_FLAGS.get("dry_run"))
+    no_hooks = bool(SETUP_FLAGS.get("no_hooks"))
+    configured: list[str] = []
+    hooked: list[str] = []
+
+    for tool in detect_ai_tools():
+        name = tool["name"]
+        if tool["detected"] and not tool["configured"] and tool.get("can_auto_fix"):
+            sys.stdout.write(f"  {C.GREEN}✓{C.RESET} {name:<18s} found → wiring… ")
+            sys.stdout.flush()
+            if dry_run:
+                print(f"{C.DIM}(dry run){C.RESET}")
+                configured.append(name)
+            else:
+                # A single tool with an unreadable config (invalid JSON) must
+                # not abort the whole wizard before the edition/realm policy is
+                # persisted — skip it and continue, as configure_all_detected
+                # does for `memee doctor`.
+                try:
+                    ok = configure_tool(tool["id"])
+                except RuntimeError as e:
+                    ok = False
+                    print(f"{C.RED}✗{C.RESET} {C.DIM}({e}){C.RESET}")
+                else:
+                    print(f"{C.GREEN}✓{C.RESET}" if ok else f"{C.RED}✗{C.RESET}")
+                if ok:
+                    configured.append(name)
+        elif tool["detected"] and tool["configured"]:
+            print(f"  {C.GREEN}✓{C.RESET} {name:<18s} already connected")
+            configured.append(name)
+        elif tool["detected"]:
+            print(f"  {C.GREEN}✓{C.RESET} {name:<18s} {tool.get('note', 'use via CLI')}")
+        else:
+            print(f"  {C.DIM}-{C.RESET} {name:<18s} not installed")
+
+        if (not no_hooks and not dry_run and tool.get("detected")
+                and tool.get("supports_hooks") and not tool.get("hooks_configured")):
+            try:
+                if install_hooks_for(tool["id"]):
+                    hooked.append(name)
+            except Exception:
+                pass
+
+    if not configured:
+        print(f"  {C.DIM}No local agents detected yet — run `memee doctor` after "
+              f"installing one.{C.RESET}")
+
+    # Standing "use Memee" instructions — the difference between a client that
+    # HAS the tools and one that USES them. Hookless clients (Codex) get a safe,
+    # marker-fenced block in their instructions file.
+    if not dry_run:
+        try:
+            from memee.doctor import install_agent_instructions_all
+
+            for r in install_agent_instructions_all():
+                if r.get("wrote"):
+                    print(f"  {C.GREEN}✓{C.RESET} {r['name']:<18s} "
+                          f"taught to use Memee ({r['action']} {r['path']})")
+        except Exception:
+            pass
+
+        # …and the persona: knowing HOW to use the memory is half of it;
+        # knowing WHO the user is makes the first turn feel like the hundredth.
+        try:
+            from memee.doctor import install_persona_all
+
+            for r in install_persona_all():
+                name = r.get("name", r.get("client_id", ""))
+                if r.get("action") == "mcp-only":
+                    print(f"  {C.DIM}·{C.RESET} {name:<18s} "
+                          f"reads the persona over MCP (memee://persona)")
+                elif r.get("wrote"):
+                    print(f"  {C.GREEN}✓{C.RESET} {name:<18s} "
+                          f"given your persona ({r['action']} {r['path']})")
+        except Exception:
+            pass
+
+    # The two paths doctor can't wire automatically.
+    print()
+    print(f"  {C.DIM}Claude / ChatGPT apps (incl. phone): a connector — set up in a moment.{C.RESET}")
+    print(f"  {C.DIM}Grok & local models (oMLX/Ollama): no native connector — run them")
+    print(f"  inside an MCP client (e.g. Osaurus) that holds the Memee link.{C.RESET}")
+    return {"configured": configured, "hooked": hooked}
+
+
+def _multiselect(prompt: str, options: list[tuple[str, str]],
+                 defaults: set[str]) -> set[str]:
+    """Checkbox-style prompt. ``options`` is ``[(key, label)]``; ``defaults``
+    are pre-selected keys. The user types a comma list of numbers to TOGGLE, or
+    Enter to accept the defaults. Non-interactive stdin keeps the defaults."""
+    print(f"\n  {prompt}")
+    keys = [k for k, _ in options]
+    sel = set(defaults)
+    for i, (k, label) in enumerate(options, 1):
+        mark = f"{C.BGREEN}[x]{C.RESET}" if k in sel else "[ ]"
+        print(f"    {mark} {C.BOLD}{i}{C.RESET}. {label}")
+    try:
+        raw = input(f"\n  {C.DIM}Enter to accept, or numbers to toggle "
+                    f"(e.g. 2){C.RESET}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return sel
+    for tok in raw.replace(",", " ").split():
+        if tok.isdigit() and 1 <= int(tok) <= len(keys):
+            k = keys[int(tok) - 1]
+            sel.symmetric_difference_update({k})
+    return sel
+
+
+def _choose_categories(edition: str) -> tuple[list[str], bool]:
+    """Step 3 — which realms to keep, and whether personal stays private.
+
+    Returns ``(allowed_realms, share_personal)``. Personal defaults ON for a
+    personal edition (and private), OFF for Pro (a company must not hold staff
+    personal data unless an admin re-enables it).
+    """
+    _section("STEP 3: What should Memee remember?")
+    print(f"  {C.DIM}Every memory belongs to one realm. Pick which ones your")
+    print(f"  agents may use across your tools.{C.RESET}")
+
+    opts = [
+        ("professional", f"{C.BCYAN}Professional{C.RESET} — work knowledge, patterns, decisions"),
+        ("personal", f"{C.BYELLOW}Personal{C.RESET} — who you are, preferences, life (private by default)"),
+        ("project", f"{C.G3}Project{C.RESET} — what you're working on right now"),
+    ]
+    if edition == "pro":
+        defaults = {"professional", "project"}   # personal off for companies
+    else:
+        defaults = {"professional", "personal", "project"}
+
+    chosen = _multiselect("Realms to remember:", opts, defaults)
+    # Professional is the floor — a memory hub with nothing on is pointless.
+    chosen.add("professional")
+    realms = [k for k, _ in opts if k in chosen]
+
+    share_personal = False
+    if "personal" in realms:
+        print(f"\n  {C.DIM}Your personal realm is private to your own agents by "
+              f"default.{C.RESET}")
+        share_personal = _confirm(
+            "Allow personal memories to be shared across shared/team scopes too?",
+            default=False,
+        )
+    return realms, share_personal
+
+
+def _persist_onboarding_policy(edition: str, realms: list[str],
+                               share_personal: bool) -> None:
+    """Write the edition + realm choices onto the active brain's policy."""
+    if bool(SETUP_FLAGS.get("dry_run")):
+        print(f"  {C.DIM}(dry run — would save edition={edition}, "
+              f"realms={realms}){C.RESET}")
+        return
+    try:
+        from memee.storage.brains import ensure_brain
+        from memee.storage.database import get_session, init_db
+        from memee.storage.models import Brain, current_brain_id
+
+        session = get_session(init_db())
+        try:
+            ensure_brain(session, os.environ.get("MEMEE_BRAIN", "default"))
+            b = session.get(Brain, current_brain_id())
+            pol = dict(b.policy or {})
+            pol["edition"] = edition
+            pol["allowed_realms"] = list(realms)
+            sharing = dict(pol.get("sharing", {}))
+            sharing.setdefault("professional", True)
+            sharing.setdefault("project", True)
+            sharing["personal"] = bool(share_personal)
+            pol["sharing"] = sharing
+            b.policy = pol
+            session.commit()
+        finally:
+            session.close()
+    except Exception as exc:  # never let persistence break the wizard
+        print(f"  {C.YELLOW}!{C.RESET} Could not save preferences ({exc}). "
+              f"Set them later with `memee brain set-sharing`.")
+
+
+def _print_onboarding_done(edition: str, agents: dict, realms: list[str]) -> None:
+    _section("YOU'RE SET")
+    ed = "Memee Pro" if edition == "pro" else "Memee"
+    conn = ", ".join(agents.get("configured") or []) or "none yet"
+    print(f"  {C.GREEN}✓{C.RESET} Edition:  {C.BOLD}{ed}{C.RESET}")
+    print(f"  {C.GREEN}✓{C.RESET} Agents:   {conn}")
+    print(f"  {C.GREEN}✓{C.RESET} Realms:   {', '.join(realms)}")
+    if agents.get("hooked"):
+        print(f"  {C.GREEN}✓{C.RESET} Auto brief+learn on: {', '.join(agents['hooked'])}")
+    print()
+    print(f"  {C.DIM}Restart any agent you just wired so it loads Memee.")
+    print(f"  Health check any time: {C.BCYAN}memee doctor{C.RESET}{C.DIM}. "
+          f"Add more later: {C.RESET}{C.BCYAN}memee doctor{C.RESET}{C.DIM} / "
+          f"{C.RESET}{C.BCYAN}memee connector up{C.RESET}{C.DIM}.{C.RESET}")
 
 
 def _setup_solo():
@@ -246,8 +568,8 @@ def _setup_solo():
     ])
 
     # Actually do the setup. OSS is single-user: we create the Organization
-    # (tenant container every Project requires) and a default Project. The
-    # paid `memee-team` package adds User and Team on top.
+    # (tenant container every Project requires) and a default Project;
+    # sharing with a team is ``memee team``.
     from memee.storage.database import init_db, get_session
     from memee.storage.models import Organization, Project
 
@@ -352,8 +674,13 @@ def _setup_solo():
                 print(f"{C.DIM}(dry run){C.RESET}")
                 configured_tools.append(tool["name"])
             else:
-                success = configure_tool(tool["id"])
-                print(f"{C.GREEN}✓ done{C.RESET}" if success else f"{C.RED}✗ failed{C.RESET}")
+                try:
+                    success = configure_tool(tool["id"])
+                except RuntimeError as e:
+                    success = False
+                    print(f"{C.RED}✗ failed{C.RESET} {C.DIM}({e}){C.RESET}")
+                else:
+                    print(f"{C.GREEN}✓ done{C.RESET}" if success else f"{C.RED}✗ failed{C.RESET}")
                 if success:
                     configured_tools.append(tool["name"])
         elif tool["detected"] and tool["configured"]:
@@ -392,7 +719,8 @@ def _setup_solo():
                     )
                     print(
                         f"      {C.GREEN}↳{C.RESET} hooks {label} "
-                        f"(SessionStart, UserPromptSubmit, Stop){backup_hint}"
+                        f"(SessionStart, UserPromptSubmit, Stop, SessionEnd)"
+                        f"{backup_hint}"
                     )
                     hooked_tools.append(tool["name"])
 
@@ -418,7 +746,16 @@ def _setup_solo():
         except Exception:
             pass
 
-    tools_str = ", ".join(configured_tools) if configured_tools else "none (run memee doctor later)"
+    # ── Nightly dream ──
+    _section("NIGHTLY DREAM")
+    dream_schedule = _schedule_dream_step(dry_run=dry_run)
+    dream_line = (
+        f"{dream_schedule.get('schedule') or '03:30'} nightly"
+        if dream_schedule.get("ok")
+        else "manual (memee dream)"
+    )
+
+    tools_str =", ".join(configured_tools) if configured_tools else "none (run memee doctor later)"
 
     # ── Success ──
     #
@@ -435,6 +772,7 @@ def _setup_solo():
         f"  Models:    {', '.join(models)}",
         f"  Tools:     {tools_str}",
         "  Scope:     personal (free tier)",
+        f"  Dream:     {dream_line}",
     ]
     if seeded_canons:
         receipt_lines.append("")
@@ -485,6 +823,14 @@ def _setup_solo():
     print(f"  every developer in your company, not just your laptop.{C.RESET}")
     print()
 
+    _section("USE IT FROM YOUR PHONE (OPTIONAL)")
+    print("  Want the same memory inside the Claude or ChatGPT app on your phone?")
+    print("  One command wires up a private connector (Tailscale + OAuth):")
+    print(f"      {C.BCYAN}memee connector up{C.RESET}")
+    print("  It prints a URL and an owner code to paste into the app's connector")
+    print(f"  settings. Check it any time with {C.BCYAN}memee connector status{C.RESET}.")
+    print()
+
     _section("YOU CAN JUST TALK TO YOUR AGENT")
 
     print("  The MCP hooks are wired. You don't need any of the commands below.")
@@ -529,24 +875,198 @@ def _setup_solo():
     print(LOGO_REMEMBER)
 
 
-def _setup_join():
-    """Join an existing team."""
-    _section("JOIN A TEAM")
+def _connector_step(dry_run: bool = False) -> dict:
+    """Wizard step: set up (or explain) the phone/desktop-app connector.
 
-    token = _ask("Team invite token")
-    _upgrade_cta(
-        "Joining a team requires Memee Team.",
-        "Install the licence-gated `memee-team` package, then rerun.",
-    )
+    The connector is what lets the Claude or ChatGPT app reach this Memee
+    over Tailscale — the whole point of the non-coder path. If Tailscale
+    is installed we offer to run the full ``memee connector up`` flow and
+    print the URL + owner code the user pastes into the app. If it isn't,
+    we print the one-line install and stop, so the wizard never fails on a
+    missing dependency.
+
+    Returns the ``connector_up`` result dict (``{}`` when skipped).
+    """
+    from memee import connector
+
+    if connector._platform() != "darwin":
+        print(f"  {C.DIM}-{C.RESET} The one-command connector is macOS-only for now.")
+        print(f"     On Linux, see {C.BCYAN}docs/remote-serve.md{C.RESET} to serve Memee to the app.")
+        return {}
+
+    if connector.find_tailscale() is None:
+        print("  To reach Memee from the Claude app on your phone, Memee uses")
+        print("  Tailscale to give this machine an https address.")
+        print()
+        print(f"  {C.YELLOW}!{C.RESET} Tailscale isn't installed yet. Install it, then finish setup:")
+        print(f"      {C.BCYAN}brew install --cask tailscale{C.RESET}")
+        print(f"      {C.DIM}(sign in via the menu-bar app, then run){C.RESET}")
+        print(f"      {C.BCYAN}memee connector up{C.RESET}")
+        return {}
+
+    print("  Tailscale is installed. Memee can set up the phone/desktop-app")
+    print("  connector now: it starts a small local server and opens an https")
+    print("  address through Tailscale. The address is reachable from the internet;")
+    print("  only someone with your owner code can connect to it.")
+    print()
+    if not _confirm("Set up the app connector now?", default=False):
+        print(f"  {C.DIM}-{C.RESET} Skipped. Run it any time: {C.BCYAN}memee connector up{C.RESET}")
+        return {}
+
+    if dry_run:
+        print(f"  {C.DIM}(dry run — would run `memee connector up`){C.RESET}")
+        return {"ok": True, "dry_run": True}
+
+    try:
+        result = connector.connector_up()
+    except Exception as exc:  # noqa: BLE001 — onboarding must survive this
+        print(f"  {C.YELLOW}!{C.RESET} Could not set up the connector: {exc}")
+        return {}
+
+    if result.get("ok") and result.get("url"):
+        print()
+        print(f"  {C.GREEN}✓{C.RESET} Connector live.")
+        _box(
+            [
+                f"{C.BOLD}Paste this into the app's connector settings:{C.RESET}",
+                f"  {C.BCYAN}{result['url']}{C.RESET}",
+                "",
+                f"{C.BOLD}Owner code (to approve the connection):{C.RESET}",
+                f"  {C.BCYAN}{result.get('owner_code', '')}{C.RESET}",
+                f"  {C.DIM}(reprint any time: memee connector code){C.RESET}",
+            ],
+            color=C.GREEN,
+            width=58,
+        )
+    else:
+        print(f"  {C.YELLOW}!{C.RESET} {result.get('message', 'connector not fully up')}")
+        print(f"     Re-run {C.BCYAN}memee connector up{C.RESET} once Tailscale is signed in.")
+    return result
+
+
+def _setup_basic():
+    """Non-technical path: someone who lives in the Claude / ChatGPT app.
+
+    No stack questions, no framework questions, no hooks talk. Three
+    things happen: a database is created, the general-purpose ``starter``
+    pack is installed so the memory isn't empty on day 1, and the app
+    connector is set up (or explained). The wizard ends pointing at the
+    exact place in the app where the URL goes.
+    """
+    dry_run = bool(SETUP_FLAGS.get("dry_run"))
+
+    _section("STEP 2: About you")
+    name = _ask("Your name", default=os.getenv("USER", "me"))
+    org_name = "personal"
+
+    _section("SETTING UP")
+    _progress("Getting ready", [
+        "Creating your private memory database",
+        "Loading a starter set of memories",
+    ])
+
+    # Create the tenant container + a default project, exactly like the
+    # solo path — OSS is single-user but the schema still needs an Org.
+    from memee.storage.database import init_db, get_session
+    from memee.storage.models import Organization, Project
+
+    session = get_session(init_db())
+    existing_org = session.query(Organization).filter_by(name=org_name).first()
+    if not existing_org:
+        org = Organization(name=org_name)
+        session.add(org)
+        session.flush()
+        proj = Project(
+            organization_id=org.id,
+            name="Default",
+            path=str(Path.cwd()),
+            stack=[],
+            tags=["everyday"],
+        )
+        session.add(proj)
+        session.commit()
+
+    # Install the non-technical starter pack so record/search show value
+    # from the first minute. Never let a pack hiccup fail the wizard.
+    seeded: list[str] = []
+    if not dry_run:
+        try:
+            from memee.engine.packs import install_pack, resolve_seed_pack
+            from memee.storage.models import (
+                MaturityLevel, Memory, MemoryType,
+            )
+
+            pack_path = resolve_seed_pack("starter")
+            if pack_path is not None:
+                result = install_pack(session, pack_path, allow_unsigned=True)
+                if not result.no_op:
+                    rows = (
+                        session.query(Memory.title)
+                        .filter(
+                            Memory.type == MemoryType.PATTERN.value,
+                            Memory.maturity.in_(
+                                [MaturityLevel.CANON.value,
+                                 MaturityLevel.VALIDATED.value]
+                            ),
+                        )
+                        .order_by(Memory.confidence_score.desc())
+                        .limit(3)
+                        .all()
+                    )
+                    seeded = [r[0] for r in rows]
+        except Exception:
+            pass
+
+    receipt = [
+        f"{C.BGREEN}✓ Memee is ready!{C.RESET}",
+        "",
+        f"  Hi {name}. Your private memory lives on this machine.",
+        "  Database:  ~/.memee/memee.db",
+    ]
+    if seeded:
+        receipt.append("")
+        receipt.append(f"  {C.BOLD}Starter memories loaded:{C.RESET}")
+        for title in seeded:
+            short = title if len(title) <= 44 else title[:41] + "..."
+            receipt.append(f"    • {short}")
+    receipt.extend([
+        "",
+        f"  {C.DIM}0 API calls. 0 cents spent. No account.{C.RESET}",
+    ])
+    print()
+    _box(receipt, color=C.GREEN, width=58)
+
+    # ── Connector ──
+    _section("CONNECT THE CLAUDE APP")
+    _connector_step(dry_run=dry_run)
+
+    # ── Done ──
+    _section("YOU'RE DONE")
+    print("  Finish in the app (phone or desktop):")
+    print()
+    print(f"  {C.BCYAN}Open the Claude app → Settings → Connectors → Add custom connector{C.RESET}")
+    print("  Paste the URL above, tap Connect, and approve with your owner code.")
+    print()
+    print("  After that, just talk to Claude normally. It can remember what")
+    print("  matters and recall it later — across chats, on every device.")
+    print()
+    print(f"  {C.DIM}Reprint the connector details any time: {C.BCYAN}memee connector status{C.RESET}")
+    print(LOGO_REMEMBER)
+
+
+def _setup_join():
+    """How to join a team. Memee has to be set up on this computer first."""
+    _section("JOIN A TEAM")
+    print("  Set up your own Memee first: memee setup, choose just me.")
+    print(f"  Then run the line your admin sent you: {C.BCYAN}memee team join URL CODE{C.RESET}")
+    print("  Your notes stay on this computer; the team sees only what you share.")
 
 
 def _setup_team_lead():
-    """Set up a new team (requires memee-team)."""
-    _upgrade_cta(
-        "Creating a team requires Memee Team.",
-        "OSS `memee` is single-user by design. Team and org scope, SSO,",
-        "and audit log live in the paid `memee-team` package.",
-    )
+    """How to start a team."""
+    _section("START A TEAM")
+    print("  A team shares notes through a small server you run yourself.")
+    print(f"  It is a separate paid package. Write to {C.BCYAN}info@memee.eu{C.RESET} to try it.")
 
 
 def _stack_to_seed_pack(stack: list[str]) -> str | None:
@@ -572,19 +1092,11 @@ def _stack_to_seed_pack(stack: list[str]) -> str | None:
         return "python-web"
     if "agent-discipline" in lowered or "agent" in lowered:
         return "agent-discipline"
-    return None
-
-
-def _upgrade_cta(*lines: str) -> None:
-    _box(
-        [
-            f"{C.BYELLOW}Memee Team required{C.RESET}",
-            "",
-            *lines,
-            "",
-            f"  Get a licence: {C.BCYAN}https://memee.eu/#pricing{C.RESET}",
-            f"  Install:       {C.BCYAN}pip install memee-team{C.RESET}",
-        ],
-        color=C.YELLOW,
-        width=58,
-    )
+    # No stack matched (an empty list, a custom stack, or Go/Swift which
+    # ship no bundled pack yet). Fall back to ``agent-discipline`` rather
+    # than ``None`` so *no* setup path ever finishes with an empty DB —
+    # the day-1 "record/search shows nothing, user leaves" failure the
+    # seed packs exist to prevent. agent-discipline is the most stack-
+    # agnostic bundled pack (it's about how agents should work, not a
+    # framework).
+    return "agent-discipline"

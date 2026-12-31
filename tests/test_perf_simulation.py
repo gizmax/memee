@@ -260,6 +260,7 @@ def populated_session(session, org):
 # ── Test 1: Bulk Memory Insertion Performance ──
 
 
+@pytest.mark.perf
 class TestBulkPerformance:
     """Test insertion and search performance at scale."""
 

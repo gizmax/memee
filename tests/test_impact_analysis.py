@@ -838,3 +838,20 @@ def test_feedback_splits_mistake_made_vs_avoided(session, org, tmp_path):
     assert made != avoided or (made > 0 and avoided == 0), (
         f"mistake_made={made} mistake_avoided={avoided} — split is wrong"
     )
+
+
+def test_record_impact_clamps_negative_saved_values(session):
+    """time/iterations 'saved' are non-negative by definition — a negative row
+    must not drag the aggregate ROI below zero (loop iter 7, agent U)."""
+    from memee.engine.impact import get_impact_summary, record_impact
+    from memee.storage.models import Memory, MemoryType
+
+    m = Memory(type=MemoryType.PATTERN.value, title="A rule worth keeping here",
+               content="body content here")
+    session.add(m)
+    session.commit()
+
+    record_impact(session, m.id, "time_saved",
+                  time_saved_minutes=-100, iterations_saved=-5)
+    summary = get_impact_summary(session)
+    assert summary["total_time_saved_minutes"] >= 0

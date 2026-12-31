@@ -16,3 +16,7 @@ data/
 .DS_Store
 .claude/
 .bench/
+
+# Swift app build artifacts
+app/MemeeApp/.build/
+app/MemeeApp/dist/

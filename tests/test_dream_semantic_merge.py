@@ -352,3 +352,193 @@ def test_empty_db_returns_zero(session):
     stats = _semantic_dedup_pass(session)
     assert stats["merged"] == 0
     assert stats["scanned_pairs"] == 0
+
+
+# ── Case-insensitive / bookkeeping-tag-aware overlap gate ───────────────────
+#
+# Regression coverage for the live-DB finding: a genuine cross-language
+# duplicate pair — "Godot UI: změna velikosti okna sama neověřuje kompaktní
+# layout" (tags ``["godot", "ui", "testing", "SilentUboat"]``) vs "Godot
+# compact screenshot must change logical content size to test responsive UI"
+# (tags ``["SilentUboat", "Godot", "UI", "QA"]``) — was never merged because
+# (a) neither memory had an embedding (see the ``_backfill_embeddings``
+# tests below) and (b) even with embeddings, the raw case-sensitive tag
+# overlap was 1/7 ≈ 0.14 (only "SilentUboat" matched — "godot"/"Godot" and
+# "ui"/"UI" didn't), well under the 0.5 gate.
+
+
+def test_case_insensitive_tag_overlap_now_merges(session):
+    """Tags differing only in case ("godot"/"Godot", "ui"/"UI") now count
+    as the same topic — the exact shape of the live cross-language pair."""
+    e1 = _vec(near=[1.0, 0.0, 0.0])
+    e2 = _vec(near=[1.0, 0.03, 0.0])
+    cz = _mk_memory(
+        session,
+        title="Godot UI: zmena velikosti okna sama neoveruje kompaktni layout",
+        content="Anti-pattern: resizing only the OS window doesn't update "
+                "the logical content size used by responsive UI checks.",
+        tags=["godot", "ui", "testing", "SilentUboat"],
+        embedding=e1,
+        mtype=MemoryType.ANTI_PATTERN.value,
+        confidence=0.6,
+        severity="medium",
+    )
+    en = _mk_memory(
+        session,
+        title="Godot compact screenshot must change logical content size",
+        content="Resizing only the OS window at 640x600 while project "
+                "content scaling keeps a wide logical viewport falsely "
+                "passes a responsive-UI screenshot test.",
+        tags=["SilentUboat", "Godot", "UI", "QA"],
+        embedding=e2,
+        mtype=MemoryType.ANTI_PATTERN.value,
+        confidence=0.8,
+        severity="medium",
+    )
+
+    stats = _semantic_dedup_pass(session)
+    session.refresh(cz)
+    session.refresh(en)
+
+    assert stats["merged"] == 1
+    # Higher confidence (en) wins; cz (lower confidence) is folded in.
+    assert cz.maturity == MaturityLevel.DEPRECATED.value
+    assert en.maturity != MaturityLevel.DEPRECATED.value
+
+
+def test_bookkeeping_tag_overlap_alone_is_not_enough(session):
+    """Two import-derived rows that share ONLY provenance tags (``import``,
+    ``claude``) — never a real topic — must not clear the tag-overlap gate
+    just because they were both written by the importer."""
+    e1 = _vec(near=[1.0, 0.0, 0.0])
+    e2 = _vec(near=[1.0, 0.02, 0.0])
+    a = _mk_memory(
+        session, title="Contoso CX positioning goal", content="x",
+        tags=["import", "claude", "contoso", "brand"], embedding=e1,
+    )
+    b = _mk_memory(
+        session, title="SilentUboat Godot WAV import note", content="y",
+        tags=["import", "claude", "godot", "audio"], embedding=e2,
+    )
+
+    stats = _semantic_dedup_pass(session)
+    session.refresh(a)
+    session.refresh(b)
+    # Topical overlap (after dropping "import"/"claude") is empty → no merge.
+    assert stats["merged"] == 0
+    assert a.maturity != MaturityLevel.DEPRECATED.value
+    assert b.maturity != MaturityLevel.DEPRECATED.value
+
+
+class TestEmbeddingBackfill:
+    """``_backfill_embeddings`` — the missing piece that let the live pair
+    above slip through: neither memory had an embedding at all, so
+    ``_embedded_corpus_matrix`` excluded both and the pass found nothing to
+    compare, no matter the tag/threshold fix."""
+
+    def test_backfills_missing_embeddings(self, session, monkeypatch):
+        from memee.engine.dream import _backfill_embeddings
+
+        m = Memory(
+            type=MemoryType.PATTERN.value,
+            title="Never-embedded pattern",
+            content="Some content long enough to pass validation.",
+            tags=["a", "b"],
+            maturity=MaturityLevel.VALIDATED.value,
+            confidence_score=0.7,
+        )
+        session.add(m)
+        session.commit()
+        assert m.embedding is None
+
+        fake_vec = _vec(near=[1.0, 0.0, 0.0])
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text",
+            lambda title, content, tags=None, **k: list(fake_vec),
+        )
+
+        stats = _backfill_embeddings(session)
+        session.refresh(m)
+        assert stats["embedded"] == 1
+        assert m.embedding == list(fake_vec)
+
+    def test_unavailable_model_is_a_safe_noop(self, session, monkeypatch):
+        """``embed_memory_text`` returning ``[]`` (model unavailable) must
+        not raise and must leave every row un-embedded."""
+        from memee.engine.dream import _backfill_embeddings
+
+        m = Memory(
+            type=MemoryType.PATTERN.value,
+            title="Also never-embedded",
+            content="Content long enough to pass basic validation.",
+            tags=["a"],
+            maturity=MaturityLevel.VALIDATED.value,
+        )
+        session.add(m)
+        session.commit()
+
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text",
+            lambda title, content, tags=None, **k: [],
+        )
+
+        stats = _backfill_embeddings(session)
+        session.refresh(m)
+        assert stats["embedded"] == 0
+        assert m.embedding is None
+
+    def test_backfill_then_dedup_catches_the_previously_missed_pair(
+        self, session, monkeypatch
+    ):
+        """End to end: two un-embedded, case-differently-tagged near
+        duplicates are found once backfill runs before the dedup pass —
+        exactly the ``run_dream_cycle`` ordering."""
+        from memee.engine.dream import _backfill_embeddings
+
+        cz = Memory(
+            type=MemoryType.ANTI_PATTERN.value,
+            title="Godot UI resize does not verify compact layout",
+            content="Resizing only the window doesn't update the logical "
+                    "content size a responsive-UI check depends on.",
+            tags=["godot", "ui", "SilentUboat"],
+            maturity=MaturityLevel.VALIDATED.value,
+            confidence_score=0.6,
+        )
+        en = Memory(
+            type=MemoryType.ANTI_PATTERN.value,
+            title="Godot compact screenshot must change logical content size",
+            content="Resizing only the OS window while content scaling "
+                    "keeps a wide logical viewport falsely passes the test.",
+            tags=["SilentUboat", "Godot", "UI"],
+            maturity=MaturityLevel.VALIDATED.value,
+            confidence_score=0.8,
+        )
+        session.add_all([cz, en])
+        session.commit()
+        assert cz.embedding is None and en.embedding is None
+
+        vectors = {
+            cz.id: _vec(near=[1.0, 0.0, 0.0]),
+            en.id: _vec(near=[1.0, 0.02, 0.0]),
+        }
+
+        def fake_embed(title, content, tags=None, **k):
+            # Identify which row this call is for by title, since the
+            # backfill loop doesn't pass the id through.
+            if title.startswith("Godot UI resize"):
+                return list(vectors[cz.id])
+            return list(vectors[en.id])
+
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text", fake_embed
+        )
+
+        backfill_stats = _backfill_embeddings(session)
+        assert backfill_stats["embedded"] == 2
+
+        dedup_stats = _semantic_dedup_pass(session)
+        session.refresh(cz)
+        session.refresh(en)
+        assert dedup_stats["merged"] == 1
+        assert cz.maturity == MaturityLevel.DEPRECATED.value or \
+            en.maturity == MaturityLevel.DEPRECATED.value

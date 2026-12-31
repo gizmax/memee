@@ -211,3 +211,15 @@ def test_legacy_isotonic_dict_without_kind_marker_loads_as_isotonic():
     curve = _curve_from_dict(legacy)
     assert isinstance(curve, IsotonicCurve)
     assert curve.xs == [0.1, 0.5]
+
+
+def test_anti_correlated_data_falls_back_to_identity():
+    """Newton on anti-correlated (predicted↑ → outcome↓) data diverges to huge/
+    negative coefficients — a numerical near-step the sigmoid merely clamps.
+    That is not a usable calibrator, so fall back to identity (loop iter 7)."""
+    rows = [(0.9, 0)] * 40 + [(0.1, 1)] * 40
+    curve = fit_beta_calibration(rows)
+    # Identity: monotone non-decreasing and bounded, not an inverted near-step.
+    assert curve.predict(0.1) <= curve.predict(0.5) <= curve.predict(0.9)
+    for p in (0.05, 0.3, 0.7, 0.95):
+        assert 0.0 <= curve.predict(p) <= 1.0

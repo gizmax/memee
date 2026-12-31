@@ -6,7 +6,7 @@ change, open an issue sketching the direction — it saves everyone rework.
 ## Quick start
 
 ```bash
-git clone https://github.com/gizmax-cz/memee.git
+git clone https://github.com/gizmax/memee.git
 cd memee
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
