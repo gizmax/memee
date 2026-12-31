@@ -232,22 +232,16 @@ def _make_backend(cfg: CMAMConfig):
 
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
-_SECRET_RE = re.compile(
-    r"(?:sk-[a-zA-Z0-9]{20,}|"                       # OpenAI / Anthropic keys
-    r"AKIA[0-9A-Z]{16}|"                             # AWS access keys
-    r"glpat-[a-zA-Z0-9_.-]{20,}|"                    # GitLab tokens
-    r"ghp_[a-zA-Z0-9]{36}|"                          # GitHub PATs
-    r"xox[baprs]-[a-zA-Z0-9-]{10,})"                 # Slack tokens
-)
+
+# Kept as a module alias for backward compatibility; the canonical pattern
+# and function now live in ``memee.redaction`` so ingest surfaces (transcript
+# miner, context store) redact identically to this export surface.
+from memee.redaction import redact_secrets as _redact  # noqa: E402
 
 
 def _slug(s: str, max_len: int = 80) -> str:
     clean = _SLUG_RE.sub("-", (s or "untitled").lower()).strip("-")
     return (clean or "untitled")[:max_len]
-
-
-def _redact(text: str) -> str:
-    return _SECRET_RE.sub("[REDACTED]", text)
 
 
 def memory_to_cmam_path(memory: Memory) -> str:
@@ -298,8 +292,10 @@ def render_memory(memory: Memory, redact: bool = True) -> str:
     ]
 
     body_parts: list[str] = []
-    if memory.summary:
-        body_parts.append(memory.summary.strip())
+    from memee.engine.gloss import own_summary
+
+    if own_summary(memory):
+        body_parts.append(own_summary(memory))
         body_parts.append("")
     if memory.content:
         body_parts.append(memory.content.strip())
@@ -324,10 +320,13 @@ def render_memory(memory: Memory, redact: bool = True) -> str:
         body_parts.append("")
 
     body = "\n".join(body_parts).rstrip() + "\n"
+    rendered = "\n".join(lines) + body
+    # Redact the WHOLE render, not just the body: a secret in the title or tags
+    # (rendered into the header above) would otherwise leave verbatim on every
+    # outbound path this feeds — CMAM export and the memee://canon resource.
     if redact:
-        body = _redact(body)
-
-    return "\n".join(lines) + body
+        rendered = _redact(rendered)
+    return rendered
 
 
 def _chunk_by_bytes(text: str, max_bytes: int) -> list[str]:
@@ -397,8 +396,16 @@ def _chunk_if_needed(content: str, path: str) -> list[tuple[str, str]]:
 # ── Index + manifest ──
 
 
-def _build_index(memories: Iterable[Memory]) -> str:
-    """Human-readable index so an agent loading /_index.md first gets a map."""
+def _build_index(
+    memories: Iterable[Memory], first_path: dict[str, str] | None = None
+) -> str:
+    """Human-readable index so an agent loading /_index.md first gets a map.
+
+    ``first_path`` maps a memory id to the actual first file written for it
+    (its ``.part-1.md`` when chunked); the link falls back to the base path for
+    un-chunked memories.
+    """
+    first_path = first_path or {}
     by_type: dict[str, list[Memory]] = {}
     for m in memories:
         by_type.setdefault(m.type, []).append(m)
@@ -431,7 +438,7 @@ def _build_index(memories: Iterable[Memory]) -> str:
         lines.append(f"## {section_titles[mtype]}")
         lines.append("")
         for m in items:
-            path = memory_to_cmam_path(m)
+            path = first_path.get(m.id) or memory_to_cmam_path(m)
             conf = round((m.confidence_score or 0.0) * 100)
             lines.append(
                 f"- [{m.title}]({path}) — conf {conf}%, "
@@ -454,6 +461,22 @@ def is_eligible_for_cmam(memory: Memory) -> bool:
     """
     if memory.deprecated_at:
         return False
+    # F1: CMAM is a delivery surface — content leaves this machine to a Claude
+    # agent store. Only professional, non-sensitive knowledge is exported;
+    # personal / project realms and above-ceiling sensitivity stay home,
+    # regardless of maturity or severity.
+    from memee.engine.realm_filter import (
+        REALM_PROFESSIONAL,
+        REALMS_AVAILABLE,
+        memory_shareable,
+    )
+
+    if REALMS_AVAILABLE:
+        realm = getattr(memory, "realm", None) or REALM_PROFESSIONAL
+        if realm != REALM_PROFESSIONAL or not memory_shareable(
+            memory, scope="all-agents"
+        ):
+            return False
     if memory.maturity == MaturityLevel.CANON.value:
         return True
     if (
@@ -467,11 +490,22 @@ def is_eligible_for_cmam(memory: Memory) -> bool:
 
 def iter_eligible_memories(session: Session) -> list[Memory]:
     """Scan the Memee DB for everything that belongs in CMAM."""
+    # v2.4.21 staging: CMAM is a delivery surface — whatever lands there
+    # is what a Claude agent reads as fact. Staged drafts stay home.
+    # F1: and only professional, non-sensitive rows leave the machine (mirror
+    # of ``is_eligible_for_cmam``'s object-level gate).
+    from memee.engine.realm_filter import REALM_PROFESSIONAL, sharing_filters
+    from memee.storage.staging import active_clause
+
+    realm_clauses = sharing_filters(session, realms=[REALM_PROFESSIONAL])
+
     canon = (
         session.query(Memory)
         .filter(
             Memory.maturity == MaturityLevel.CANON.value,
             Memory.deprecated_at.is_(None),
+            active_clause(),
+            *realm_clauses,
         )
         .all()
     )
@@ -481,6 +515,8 @@ def iter_eligible_memories(session: Session) -> list[Memory]:
         .filter(
             AntiPattern.severity == "critical",
             Memory.deprecated_at.is_(None),
+            active_clause(),
+            *realm_clauses,
         )
         .all()
     )
@@ -526,14 +562,20 @@ def sync_to_cmam(
     result = SyncResult(store_bytes=store_bytes, store_count=store_count)
 
     planned: list[tuple[str, str]] = []
+    # The ACTUAL first file written for each memory. A chunked memory is written
+    # only as `.part-1.md`, `.part-2.md`, so the index must link to the first
+    # part — memory_to_cmam_path returns the un-suffixed base, which is a 404.
+    first_path: dict[str, str] = {}
     for m in memories:
         rendered = render_memory(m, redact=cfg.redact)
         path = memory_to_cmam_path(m)
         chunks = _chunk_if_needed(rendered, path)
+        if chunks:
+            first_path[m.id] = chunks[0][0]
         planned.extend(chunks)
 
-    # Build the index over all eligible memories (not chunk paths)
-    index_content = _build_index(memories)
+    # Build the index over all eligible memories, linking to the real files.
+    index_content = _build_index(memories, first_path)
     planned.append(("/_index.md", index_content))
 
     for path, content in planned:

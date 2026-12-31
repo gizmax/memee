@@ -39,6 +39,7 @@ from memee.storage.models import (
     Project,
     ProjectMemory,
 )
+from tests.perf_budget import assert_within_budget  # noqa: E402
 
 random.seed(42)
 
@@ -784,7 +785,7 @@ class TestCompanySimulation:
         assert final["total"] > 10, "Should have accumulated memories"
         assert total_saves > 0, "Should have prevented at least some mistakes"
         assert len(incident_log) >= 5, "Should have recorded incidents"
-        assert elapsed < 30, f"Should complete in <30s, took {elapsed:.1f}s"
+        assert_within_budget(elapsed, 30, "NovaTech simulation")
 
         # Verify the org actually learned: later weeks should have
         # higher avg confidence than earlier weeks

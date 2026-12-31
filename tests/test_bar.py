@@ -313,7 +313,7 @@ def test_brief_command_writes_state_file(tmp_path, monkeypatch):
     assert not state_target.exists()
 
     from memee import config as cfg
-    cfg.settings = cfg.Settings(db_path=db_path)
+    monkeypatch.setattr(cfg, "settings", cfg.Settings(db_path=db_path))
 
     from click.testing import CliRunner
     from memee.cli import cli

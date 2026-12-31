@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memee"
-version = "2.4.18"
-description = "Cross-model shared memory for AI agents. One canon. Every model, every project, every teammate."
+version = "3.0.0"
+description = "One memory for every AI you use. It lives on your machine and knows what still holds."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -18,6 +18,8 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -27,7 +29,10 @@ dependencies = [
     "alembic>=1.13",
     "pydantic>=2.0",
     "pydantic-settings>=2.0",
-    "mcp[cli]>=1.0",
+    # mcp 2.x renamed FastMCP and changed the server API; we run on v1.
+    "mcp[cli]>=1.27,<2",
+    # Learning and the nightly pass compare vectors even without a local model.
+    "numpy>=1.24",
 ]
 
 [project.urls]
@@ -88,6 +93,10 @@ bar = [
     "rumps>=0.4; sys_platform=='darwin'",
     "watchdog>=4.0",
     "Pillow>=10.0; sys_platform=='darwin'",
+    # v2.4.19: pure-python QR codes for the "Show QR for connector URL"
+    # menu action, so a phone can scan the connector URL. Soft — the menu
+    # action degrades to showing the URL as text when it's absent.
+    "qrcode>=7.4",
 ]
 dev = [
     "pytest>=8.0",
@@ -107,6 +116,9 @@ all = [
 
 [project.scripts]
 memee = "memee.cli:main"
+# Thin, stdlib-only hook client: asks the running server for the per-prompt
+# brief, falls back to `memee brief --fast` in-process (memee/hook_client.py).
+memee-hook-brief = "memee.hook_client:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/memee"]
@@ -123,6 +135,7 @@ packages = ["src/memee"]
 "packs/seed/mcp-server-canon.memee" = "memee/seed_packs/mcp-server-canon.memee"
 "packs/seed/python-web.memee" = "memee/seed_packs/python-web.memee"
 "packs/seed/react-vite.memee" = "memee/seed_packs/react-vite.memee"
+"packs/seed/starter.memee" = "memee/seed_packs/starter.memee"
 
 # sdist EXCLUDES — keep the paid package, internal runbooks, memory dumps,
 # local DBs, and caches out of the public tar.gz even if someone accidentally
@@ -137,7 +150,10 @@ include = [
     "/docs/cmam.md",
     "/docs/benchmarks.md",
     "/docs/review-fixes.md",
-    "/docs/post-launch-todo.md",
+    "/docs/how-it-works.md",
+    "/docs/import-history.md",
+    "/docs/remote-serve.md",
+    "/docs/pack-format.md",
     "/README.md",
     "/CHANGELOG.md",
     "/CONTRIBUTING.md",
@@ -169,8 +185,10 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-# Default ruff selection covers most of what we want. The rules we deliberately
-# relax for this codebase, with reasons:
+# Spelled out, not left to ruff: 0.17 widened its default set and failed a
+# clean tree. These are the defaults the code was written against.
+select = ["E4", "E7", "E9", "F"]
+# The rules we deliberately relax for this codebase, with reasons:
 #   E402  Module import not at top of file — alembic/env.py does
 #         `sys.path.insert` before importing from memee; that's the documented
 #         Alembic-scripts pattern.
@@ -189,3 +207,9 @@ ignore = ["E402", "E741", "F841"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Wall-clock benchmarks fail on a loaded machine while the code is fine,
+# so they are opt-in: `pytest -m perf` runs them (a later -m wins).
+addopts = '-m "not perf"'
+markers = [
+    "perf: wall-clock benchmark / throughput assertion (deselected by default; run with -m perf)",
+]

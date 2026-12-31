@@ -23,7 +23,7 @@ from memee.storage.models import (
 )
 
 # Matches `[mem:8hex · <maturity> <conf>%]` anywhere in a bullet line.
-PREFIX_RE = re.compile(r"\[mem:[0-9a-f]{8} · \w+ \d{1,3}%\]")
+PREFIX_RE = re.compile(r"\[mem:[0-9a-f]{8} · \w+ \d{1,3}%(?: · \d{4}-\d{2}-\d{2})?\]")
 
 
 class _FakeMem:

@@ -145,6 +145,24 @@ def test_render_redacts_secrets(session, org):
     assert "[REDACTED]" in out
 
 
+def test_render_redacts_secret_in_title(session, org):
+    """A secret in the TITLE (rendered into the header) must be redacted too —
+    render used to scrub only the body (loop iter 5, agent N)."""
+    m = Memory(
+        type=MemoryType.LESSON.value,
+        maturity=MaturityLevel.CANON.value,
+        title="deploy key AKIAIOSFODNN7EXAMPLE leaked in the runbook",
+        content="ordinary body, nothing secret here",
+        tags=["security"],
+        confidence_score=0.9,
+    )
+    session.add(m)
+    session.flush()
+    out = render_memory(m, redact=True)
+    assert "AKIAIOSFODNN7EXAMPLE" not in out, "secret in title leaked"
+    assert "[REDACTED]" in out
+
+
 # ── Chunking ──
 
 
@@ -302,6 +320,28 @@ def test_sync_writes_canon_and_critical_to_fs(session, org, tmp_path):
     # Critical AP path
     warnings_dir = tmp_path / "cmam" / "warnings" / "critical"
     assert any(p.suffix == ".md" for p in warnings_dir.iterdir())
+
+
+def test_index_links_to_chunk_files_that_exist(session, org, tmp_path):
+    """A memory over the 100 KB chunk threshold is written only as .part-N.md;
+    the index must link to the first part, not the un-suffixed base path (which
+    was a 404) — loop iter 6, agent Q."""
+    import re
+
+    m = _canon_pattern(session, org, title="A very large canon pattern here")
+    m.content = "x" * 130_000
+    session.commit()
+
+    root = tmp_path / "cmam"
+    sync_to_cmam(session, CMAMConfig(store_id="t", backend="fs", local_root=root))
+
+    index_text = (root / "_index.md").read_text()
+    links = re.findall(r"\]\((/[^)]+)\)", index_text)
+    assert links, "index has no links"
+    for link in links:
+        assert (root / link.lstrip("/")).exists(), f"index link 404: {link}"
+    # And it really was chunked into parts.
+    assert list(root.rglob("*.part-1.md")), "expected a chunked .part-1.md file"
 
 
 def test_sync_is_idempotent(session, org, tmp_path):

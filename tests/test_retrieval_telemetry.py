@@ -184,11 +184,15 @@ def test_mark_event_accepted_without_position(session, corpus):
     assert m["total"] == 5
     assert m["accepted"] == 4
     assert m["accepted_memory_rate"] == pytest.approx(0.8, abs=1e-4)
-    # hit@1: 4 accepted events have accepted_memory_id == top_memory_id
-    #   → 4/5 = 0.8
+    # hit@1: 4 accepted events have accepted_memory_id == top_memory_id → 4/5.
     assert m["hit_at_1"] == pytest.approx(0.8, abs=1e-4)
-    # hit@3: only 1 event has a known position < 3.
-    assert m["hit_at_3"] == pytest.approx(0.2, abs=1e-4)
+    # hit@3: an accepted==top pick IS position 0, so it counts even without an
+    # explicit rank — all 4 top-acceptances count → 4/5. (Previously a
+    # positionless top-acceptance counted toward hit@1 but not hit@3, so hit@1
+    # could exceed hit@3 — an impossible ordering.)
+    assert m["hit_at_3"] == pytest.approx(0.8, abs=1e-4)
+    # The invariant that motivated the fix: hit@k is non-decreasing in k.
+    assert m["hit_at_1"] <= m["hit_at_3"]
 
 
 def test_missing_event_id_returns_false(session):
@@ -230,3 +234,109 @@ def test_retrieval_api_endpoint_shape(session, corpus):
         assert "proxy" in body["notes"]["time_to_solution_p50_ms"].lower()
     finally:
         app.dependency_overrides.pop(get_db, None)
+
+
+def test_acceptance_feeds_confidence(session, corpus, monkeypatch):
+    """A memory the agent actually USES gains confidence (soft validation) —
+    real usage teaches the store what's valuable, and only once per pick."""
+    monkeypatch.setenv("MEMEE_TELEMETRY", "1")
+    monkeypatch.setenv("MEMEE_USAGE_LEARNING", "1")
+
+    # A fresh mid-confidence memory (no seeded posterior yet) — soft validation
+    # adds positive evidence and nudges it up.
+    mem = Memory(
+        type=MemoryType.PATTERN.value, title="Batch writes in a transaction",
+        content="Wrap many inserts in one transaction to cut fsyncs.",
+        tags=["sqlite", "perf"], confidence_score=0.5,
+        maturity=MaturityLevel.TESTED.value,
+    )
+    session.add(mem)
+    session.commit()
+    before = mem.confidence_score
+
+    eid = record_search_event(session, "batch writes", [{"memory": mem}], 5.0)
+    assert eid is not None
+
+    assert mark_event_accepted(session, eid, mem.id, position=0) is True
+    session.expire_all()
+    after = session.get(Memory, mem.id).confidence_score
+    assert after > before, "acceptance should raise confidence"
+
+    # Re-marking the same pick must not keep bumping.
+    again = session.get(Memory, mem.id).confidence_score
+    mark_event_accepted(session, eid, mem.id, position=0)
+    session.expire_all()
+    assert session.get(Memory, mem.id).confidence_score == again
+
+
+def test_usage_learning_can_be_disabled(session, corpus, monkeypatch):
+    monkeypatch.setenv("MEMEE_TELEMETRY", "1")
+    monkeypatch.setenv("MEMEE_USAGE_LEARNING", "0")
+
+    mem = corpus[1]
+    before = mem.confidence_score
+    eid = record_search_event(session, "SQLite WAL", [{"memory": mem}], 5.0)
+    mark_event_accepted(session, eid, mem.id, position=0)
+    session.expire_all()
+    assert session.get(Memory, mem.id).confidence_score == before
+
+
+def test_search_event_stamps_actor_agent(session, corpus, monkeypatch):
+    """Per-agent adoption needs each read attributed to the agent that made it."""
+    monkeypatch.setenv("MEMEE_TELEMETRY", "1")
+    monkeypatch.setenv("MEMEE_AGENT", "codex-cli")
+
+    eid = record_search_event(session, "timeout API", [{"memory": corpus[0]}], 5.0)
+    ev = session.get(SearchEvent, eid)
+    assert ev.actor_agent == "codex-cli"
+
+
+def test_briefing_events_count_as_reads_not_searches(session, corpus, monkeypatch):
+    """A briefing is a READ (adoption) but not a ranked search — it must not
+    pollute hit@k."""
+    monkeypatch.setenv("MEMEE_TELEMETRY", "1")
+    from memee.engine.telemetry import (
+        BRIEFING_MARKER,
+        compute_retrieval_metrics,
+        record_briefing_event,
+    )
+
+    before = compute_retrieval_metrics(session, 30)["total"]
+    eid = record_briefing_event(session, "write tests for the parser", 5)
+    assert eid is not None
+    ev = session.get(SearchEvent, eid)
+    assert ev.ranker_version == BRIEFING_MARKER
+    assert ev.returned_count == 5
+
+    # Excluded from hit@k metrics.
+    after = compute_retrieval_metrics(session, 30)["total"]
+    assert after == before, "briefing must not count toward hit@k total"
+
+
+def test_toggling_acceptance_does_not_double_credit(session, corpus, monkeypatch):
+    """Confidence learning fires only on an event's FIRST acceptance — changing
+    the pick (A→B→A) updates hit@k but must not inflate confidence per click."""
+    monkeypatch.setenv("MEMEE_TELEMETRY", "1")
+    monkeypatch.setenv("MEMEE_USAGE_LEARNING", "1")
+
+    a = Memory(type=MemoryType.PATTERN.value, title="Alpha rule for pooling",
+               content="Alpha body long enough to be content.", tags=["x"],
+               confidence_score=0.5, maturity=MaturityLevel.TESTED.value)
+    b = Memory(type=MemoryType.PATTERN.value, title="Beta rule for pooling",
+               content="Beta body long enough to be content.", tags=["x"],
+               confidence_score=0.5, maturity=MaturityLevel.TESTED.value)
+    session.add_all([a, b])
+    session.commit()
+
+    eid = record_search_event(session, "pooling", [{"memory": a}, {"memory": b}], 3.0)
+    mark_event_accepted(session, eid, a.id, position=0)
+    session.expire_all()
+    after_first = session.get(Memory, a.id).confidence_score
+    assert after_first > 0.5                      # first accept credits
+
+    mark_event_accepted(session, eid, b.id, position=1)   # change pick
+    mark_event_accepted(session, eid, a.id, position=0)   # toggle back
+    session.expire_all()
+    assert session.get(Memory, a.id).confidence_score == after_first  # no re-credit
+    # hit@k still reflects the latest pick.
+    assert session.get(SearchEvent, eid).accepted_memory_id == a.id

@@ -33,9 +33,17 @@ def generate_changelog(
     """Generate knowledge changelog for the last N days."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
 
+    # "What changed this week" must count only in-circulation rows of the ACTIVE
+    # brain — not staged drafts (not yet knowledge) and not other brains' rows.
+    from memee.storage.brains import active_brain
+    from memee.storage.staging import active_memories
+
+    def _scoped(q):
+        return active_brain(active_memories(q))
+
     # New memories
     new_memories = (
-        session.query(Memory)
+        _scoped(session.query(Memory))
         .filter(Memory.created_at >= cutoff)
         .order_by(Memory.created_at.desc())
         .all()
@@ -61,7 +69,7 @@ def generate_changelog(
 
     # Deprecated
     deprecated = (
-        session.query(Memory)
+        _scoped(session.query(Memory))
         .filter(
             Memory.maturity == MaturityLevel.DEPRECATED.value,
             Memory.deprecated_at >= cutoff,
@@ -79,12 +87,12 @@ def generate_changelog(
         .all()
     )
 
-    # Stats
-    total = session.query(func.count(Memory.id)).scalar() or 0
-    canon = session.query(func.count(Memory.id)).filter(
+    # Stats — same in-circulation, active-brain basis.
+    total = _scoped(session.query(func.count(Memory.id))).scalar() or 0
+    canon = _scoped(session.query(func.count(Memory.id))).filter(
         Memory.maturity == MaturityLevel.CANON.value
     ).scalar() or 0
-    avg_conf = session.query(func.avg(Memory.confidence_score)).scalar() or 0
+    avg_conf = _scoped(session.query(func.avg(Memory.confidence_score))).scalar() or 0
 
     return {
         "period_days": days,

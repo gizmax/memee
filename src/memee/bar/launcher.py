@@ -137,6 +137,13 @@ def install_launch_agent() -> LauncherResult:
 
     payload = build_plist_bytes()
     target.write_bytes(payload)
+    # launchd creates StandardOutPath with the default umask (0644);
+    # pre-create it 0600 so it stays private.
+    from memee.perms import touch_private
+
+    touch_private(
+        Path(os.environ.get("MEMEE_HOME") or str(Path.home() / ".memee")) / "bar.log"
+    )
 
     # Unload first (ignore failure — plist might not have been loaded
     # yet), then bootstrap. `bootstrap` is the modern API; `load` is

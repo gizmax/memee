@@ -397,8 +397,16 @@ def fit_beta_calibration(
         if max_step < tol:
             break
 
-    return BetaCurve(a=theta[0], b=theta[1], c=theta[2],
-                     n_train=n, slice_key=slice_key)
+    a, b, c = theta
+    # Beta calibration is monotonic only for a, b >= 0; Newton on anti-correlated
+    # (predicted↑ → outcome↓) data has no step damping and drives the
+    # coefficients negative or to huge magnitudes — a numerical near-step, often
+    # inverted, that the sigmoid merely clamps into [0,1]. That is not a usable
+    # calibrator, so fall back to identity rather than shipping garbage.
+    _MAX_COEF = 50.0
+    if not (0.0 <= a <= _MAX_COEF and 0.0 <= b <= _MAX_COEF and abs(c) <= _MAX_COEF):
+        return BetaCurve(slice_key=slice_key, n_train=n)
+    return BetaCurve(a=a, b=b, c=c, n_train=n, slice_key=slice_key)
 
 
 def _solve_3x3(M: list[list[float]], b: list[float]) -> list[float] | None:

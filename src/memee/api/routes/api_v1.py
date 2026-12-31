@@ -52,6 +52,26 @@ def get_db():
         session.close()
 
 
+def _scope_memories(q):
+    """Brain + staging scoping — the same chokepoint every engine read uses:
+    only the active brain's circulating (non-staged) rows. The REST reads build
+    their own ``session.query(Memory)`` and had been skipping this, leaking
+    staged and other-brain rows to any loopback reader."""
+    from memee.storage.brains import active_brain
+    from memee.storage.staging import active_memories
+
+    return active_brain(active_memories(q))
+
+
+def _clamp_read_limit(limit: int, *, default: int, maxv: int) -> int:
+    """Bound a caller-supplied ``limit`` (negative → unbounded in SQLite)."""
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(n, maxv))
+
+
 @router.get("/stats")
 def get_stats(session: Session = Depends(get_db)):
     """Overall org stats."""
@@ -86,46 +106,164 @@ def get_stats(session: Session = Depends(get_db)):
     }
 
 
+def _iso(value) -> str | None:
+    """ISO-8601 for a datetime column, or ``None``."""
+    return value.isoformat() if value else None
+
+
+def _serialize_memory(m: Memory) -> dict:
+    """List-shaped view of a memory for the desktop app + dashboard.
+
+    Carries every field the native client renders. Old keys (``confidence``,
+    ``agent``) are kept alongside their canonical twins (``confidence_score``,
+    ``source_agent``) so existing consumers of this endpoint don't break.
+    """
+    return {
+        "id": m.id[:8],
+        "type": m.type,
+        "maturity": m.maturity,
+        "title": m.title,
+        "confidence": round(m.confidence_score, 3),
+        "confidence_score": round(m.confidence_score, 3),
+        "validations": m.validation_count,
+        "projects": m.project_count,
+        "tags": m.tags or [],
+        "agent": m.source_agent,
+        "source_agent": m.source_agent,
+        "realm": m.realm or "professional",
+        "sensitivity": m.sensitivity or "internal",
+        "updated_at": _iso(m.updated_at) or _iso(m.created_at),
+    }
+
+
 @router.get("/memories")
 def list_memories(
     type: str = "",
     maturity: str = "",
+    realm: str = "",
+    include_personal: bool = False,
     limit: int = 50,
     session: Session = Depends(get_db),
 ):
-    """List memories with optional filters."""
-    q = session.query(Memory).order_by(Memory.confidence_score.desc())
+    """List memories with optional filters.
+
+    ``realm`` (``professional`` | ``personal`` | ``project``) restricts the
+    result to one realm and is honoured verbatim — asking for ``personal``
+    returns personal memories. With no ``realm`` the F1 privacy default
+    applies: professional + project, personal withheld unless
+    ``include_personal=true`` or the brain policy shares it. This is the same
+    ``realm_filter.sharing_filters`` chokepoint ``search.py`` uses; owner
+    loopback reads see their own confidential rows (no sensitivity ceiling).
+    """
+    from memee.engine.realm_filter import sharing_filters
+
+    q = _scope_memories(session.query(Memory)).order_by(
+        Memory.confidence_score.desc()
+    )
     if type:
         q = q.filter(Memory.type == type)
     if maturity:
         q = q.filter(Memory.maturity == maturity)
 
-    memories = q.limit(limit).all()
-    return [
-        {
-            "id": m.id[:8],
-            "type": m.type,
-            "maturity": m.maturity,
-            "title": m.title,
-            "confidence": round(m.confidence_score, 3),
-            "validations": m.validation_count,
-            "projects": m.project_count,
-            "tags": m.tags or [],
-            "agent": m.source_agent,
-        }
-        for m in memories
-    ]
+    realms = [realm] if realm else None
+    for _clause in sharing_filters(
+        session,
+        include_personal=include_personal,
+        max_sensitivity=None,
+        realms=realms,
+    ):
+        q = q.filter(_clause)
+
+    memories = q.limit(_clamp_read_limit(limit, default=50, maxv=500)).all()
+    return [_serialize_memory(m) for m in memories]
+
+
+@router.get("/profile")
+def get_profile(session: Session = Depends(get_db)):
+    """The editable user profile — named facts the user owns (F2).
+
+    Read-only; loopback. Pinned facts sort first, then most-recently updated.
+    """
+    from memee.engine.profile import describe as describe_fact
+    from memee.engine.profile import get_profile as _get_profile
+
+    return [describe_fact(f) for f in _get_profile(session)]
+
+
+@router.get("/episodes")
+def list_episodes(
+    project: str = "",
+    realm: str = "",
+    include_personal: bool = False,
+    limit: int = 50,
+    session: Session = Depends(get_db),
+):
+    """Newest-first episodic timeline (F2), realm-filtered and PII-redacted.
+
+    Same "personal is private unless opted in" rule as every other read
+    surface: with no ``realm`` the default allow-list is professional +
+    project, personal added only with ``include_personal=true`` or a sharing
+    policy. ``realm=personal`` is *not* a way around that — it is refused
+    (400) unless ``include_personal=true`` comes with it.
+
+    Reads here are shared reads, so what an episode legitimately stores for
+    its owner is gated on the way out: bodies are rendered at the ``internal``
+    ceiling (email / phone / IBAN → ``[REDACTED]``) and ``secret``-tier rows
+    are withheld. ``memee timeline`` on the owner's machine shows the text.
+    """
+    from fastapi import HTTPException
+
+    from memee.engine.episodes import describe, shared_timeline
+
+    try:
+        episodes = shared_timeline(
+            session,
+            project=project or None,
+            realm=realm or None,
+            include_personal=include_personal,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    out = []
+    for episode in episodes:
+        shown = describe(episode, redact=True)
+        out.append({
+            "id": episode.id[:8],
+            "title": shown["title"],
+            "summary": shown["summary"],
+            "project": episode.project or "",
+            "outcome": shown["outcome"],
+            "realm": episode.realm,
+            "occurred_at": _iso(episode.occurred_at),
+        })
+    return out
+
+
+@router.get("/realms/summary")
+def realms_summary(session: Session = Depends(get_db)):
+    """Per-realm memory counts + edition, for the app's dashboard window.
+
+    Reuses the menubar's ``hub_realm_summary`` so the API and the tray agree
+    on the numbers; a NULL realm (legacy row) counts as professional.
+    """
+    from memee.bar.app import hub_realm_summary
+
+    return hub_realm_summary(session)
 
 
 @router.get("/anti-patterns")
 def list_anti_patterns(session: Session = Depends(get_db)):
     """List all anti-patterns with details."""
-    results = (
+    from memee.engine.realm_filter import sharing_filters
+
+    q = _scope_memories(
         session.query(Memory, AntiPattern)
         .join(AntiPattern, AntiPattern.memory_id == Memory.id)
-        .order_by(Memory.confidence_score.desc())
-        .all()
     )
+    for _clause in sharing_filters(session):
+        q = q.filter(_clause)
+    results = q.order_by(Memory.confidence_score.desc()).all()
     return [
         {
             "id": m.id[:8],
@@ -181,6 +319,8 @@ def list_projects(session: Session = Depends(get_db)):
         .group_by(Project.id)
         .all()
     )
+    # A project with zero linked memories has nothing to show — it's a detected
+    # or leftover entity, not content — so it's omitted from the list.
     result = [
         {
             "id": r.id[:8],
@@ -190,8 +330,171 @@ def list_projects(session: Session = Depends(get_db)):
             "memories": int(r.memories or 0),
         }
         for r in rows
+        if int(r.memories or 0) > 0
     ]
     return sorted(result, key=lambda x: -x["memories"])
+
+
+@router.get("/projects/{project_id}/memories")
+def list_project_memories(
+    project_id: str,
+    limit: int = 200,
+    session: Session = Depends(get_db),
+):
+    """Memories linked to one project via ``ProjectMemory``.
+
+    ``project_id`` accepts the full UUID or the 8-char prefix the
+    ``/projects`` list hands out. A prefix that matches more than one
+    project is treated as "not found" (404) — silently picking one would
+    let the app open the wrong project's memories. Ordered by confidence
+    so the strongest knowledge shows first, mirroring ``/memories``.
+    """
+    from fastapi import HTTPException
+
+    matches = (
+        session.query(Project.id)
+        .filter(Project.id.like(f"{project_id}%"))
+        .limit(2)
+        .all()
+    )
+    if not matches:
+        raise HTTPException(status_code=404, detail=f"No project matches '{project_id}'.")
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=404,
+            detail=f"'{project_id}' is ambiguous across multiple projects.",
+        )
+    resolved_id = matches[0].id
+
+    from memee.engine.realm_filter import sharing_filters
+
+    q = _scope_memories(
+        session.query(Memory)
+        .join(ProjectMemory, ProjectMemory.memory_id == Memory.id)
+        .filter(ProjectMemory.project_id == resolved_id)
+    )
+    for _clause in sharing_filters(session):
+        q = q.filter(_clause)
+    memories = (
+        q.order_by(Memory.confidence_score.desc())
+        .limit(_clamp_read_limit(limit, default=200, maxv=500))
+        .all()
+    )
+    return [_serialize_memory(m) for m in memories]
+
+
+@router.get("/clients")
+def list_clients():
+    """AI tools/agents Memee is wired into, for the menubar dashboard.
+
+    Reads each tool's config file via ``doctor.detect_ai_tools`` (no writes,
+    no network) and returns a compact ``{name, detected, configured}`` row
+    per tool. The optional ``connector`` block reports the public-connector
+    LaunchAgent/Funnel state (Claude/ChatGPT-over-connector) — best effort,
+    never fatal: any probe failure just drops the block.
+    """
+    from memee.doctor import detect_ai_tools
+
+    clients = [
+        {
+            "name": t.get("name", t.get("id", "")),
+            "detected": bool(t.get("detected")),
+            "configured": bool(t.get("configured")),
+        }
+        for t in detect_ai_tools()
+    ]
+
+    result: dict = {"clients": clients}
+    try:
+        from memee.connector import connector_status
+
+        st = connector_status()
+        result["connector"] = {
+            "supported": bool(st.get("supported")),
+            "installed": bool(st.get("installed")),
+            "loaded": bool(st.get("loaded")),
+            "funnel": bool(st.get("funnel")),
+            "authorized": bool(st.get("authorized")),
+            "url": st.get("url") or st.get("public_url") or "",
+        }
+    except Exception:
+        pass
+
+    return result
+
+
+@router.get("/adoption")
+def adoption(since_days: int = 30, session: Session = Depends(get_db)):
+    """Per-agent adoption for the app dashboard: is each agent actually USING
+    the memory? Briefings + searches (reads), how many searches were used
+    (acceptance), and records — attributed to the agent that issued them."""
+    from datetime import timedelta
+
+    from sqlalchemy import func
+
+    from memee.engine.telemetry import BRIEFING_MARKER
+    from memee.storage.models import AuditEvent, SearchEvent, utcnow
+
+    days = max(1, min(int(since_days or 30), 365))
+    cutoff = utcnow() - timedelta(days=days)
+
+    per: dict[str, dict] = {}
+
+    def _row(agent):
+        return per.setdefault(
+            agent or "unknown",
+            {"agent": agent or "unknown", "briefs": 0, "searches": 0,
+             "used": 0, "records": 0},
+        )
+
+    for agent, ranker, accepted_id in session.query(
+        SearchEvent.actor_agent, SearchEvent.ranker_version,
+        SearchEvent.accepted_memory_id,
+    ).filter(SearchEvent.created_at >= cutoff).all():
+        r = _row(agent)
+        if ranker == BRIEFING_MARKER:
+            r["briefs"] += 1
+        else:
+            r["searches"] += 1
+            if accepted_id:
+                r["used"] += 1
+
+    for agent, cnt in session.query(
+        AuditEvent.actor_agent, func.count(AuditEvent.id)
+    ).filter(AuditEvent.ts >= cutoff, AuditEvent.action == "record").group_by(
+        AuditEvent.actor_agent).all():
+        _row(agent)["records"] += int(cnt or 0)
+
+    # Proven use vs blanket credit (engine/layer_stats): ``proven`` per agent
+    # is evidence of use (citation, grounded lookup, explicit validate,
+    # accepted search); ``credited`` is the outcome loop's blanket credit and
+    # is reported only as a total — it proves nothing about use. Acceptance
+    # stays accepted / searches, i.e. proven-only. ``import:*`` actors are
+    # excluded from both.
+    from memee.engine.layer_stats import proven_by_agent, usage_totals
+
+    proven = proven_by_agent(session, cutoff)
+    for agent in proven:
+        _row(agent)
+
+    rows = []
+    for r in per.values():
+        r["acceptance"] = round(r["used"] / r["searches"], 3) if r["searches"] else None
+        r["reads"] = r["briefs"] + r["searches"]
+        r["proven"] = int(proven.get(r["agent"], 0))
+        rows.append(r)
+    rows.sort(key=lambda x: (x["reads"] + x["records"]), reverse=True)
+    totals = usage_totals(session, cutoff)
+    return {
+        "since_days": days,
+        "agents": rows,
+        "usage": {
+            "proven": totals["proven"],
+            "credited": totals["credited"],
+            "by_kind": totals["by_kind"],
+            "ignored_import": totals["ignored_import"],
+        },
+    }
 
 
 @router.get("/agents")

@@ -34,6 +34,7 @@ from memee.storage.models import (
     Project,
     ProjectMemory,
 )
+from tests.perf_budget import assert_within_budget  # noqa: E402
 
 random.seed(2026)
 
@@ -719,5 +720,5 @@ class TestLargeScaleSimulation:
         # ── Assertions ──
         assert total_final > 200, f"Should have 200+ memories, got {total_final}"
         assert final["avg_confidence"] > 0.45, "Avg confidence should be above 0.45"
-        assert elapsed < 30, f"Simulation should complete in <30s, took {elapsed:.1f}s"
+        assert_within_budget(elapsed, 30, "large-scale simulation")
         assert metrics["anti_pattern_avoidances"] > 0, "Should have some avoidances"

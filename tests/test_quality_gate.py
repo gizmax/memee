@@ -430,3 +430,219 @@ class TestMergeEvidenceChain:
         assert set(seed.tags) == {"python", "fastapi"}
         indexed = {t.tag for t in session.query(MemoryTag).filter_by(memory_id=seed.id)}
         assert indexed == {"python", "fastapi"}
+
+
+class TestWriteTimeSemanticDedup:
+    """Embedding-cosine near-duplicate check (plan: data-quality noise, part
+    A) — catches what the lexical/tag-based dedup above structurally cannot:
+    a cross-language paraphrase like "Godot UI: zmena velikosti okna sama
+    neoveruje kompaktni layout" / "Godot compact screenshot must change
+    logical content size" shares no title tokens and may carry no shared
+    tags at all. All tests fake the embedding model (via monkeypatch) so
+    they run deterministically without a real sentence-transformers load.
+    """
+
+    @staticmethod
+    def _fake_embeddings(monkeypatch, vectors: dict[str, list[float]]):
+        """Route ``embed_memory_text(title, ...)`` to ``vectors[title]`` and
+        make cosine_similarity the plain dot product (vectors below are
+        already unit-ish for readability)."""
+
+        def fake_embed(title, content, tags=None):
+            return list(vectors.get(title, []))
+
+        def fake_cosine(a, b):
+            if not a or not b or len(a) != len(b):
+                return 0.0
+            return sum(x * y for x, y in zip(a, b))
+
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text", fake_embed
+        )
+        monkeypatch.setattr(
+            "memee.engine.embeddings.cosine_similarity", fake_cosine
+        )
+
+    def test_cross_language_paraphrase_is_found_and_merged(self, session, monkeypatch):
+        existing_title = "Godot UI: zmena velikosti okna sama neoveruje kompaktni layout"
+        new_title = "Godot compact screenshot must change logical content size"
+        vectors = {
+            existing_title: [1.0, 0.0, 0.0],
+            new_title: [0.99, 0.05, 0.0],  # cosine ~0.999 with the above
+        }
+        self._fake_embeddings(monkeypatch, vectors)
+
+        existing = Memory(
+            type=MemoryType.ANTI_PATTERN.value,
+            title=existing_title,
+            content="Anti-pattern about compact layout verification.",
+            tags=["godot", "ui", "testing", "SilentUboat"],
+            embedding=vectors[existing_title],
+        )
+        session.add(existing)
+        session.commit()
+
+        result = run_quality_gate(
+            session,
+            title=new_title,
+            content="Resizing only the OS window keeps a wide logical "
+                    "viewport, falsely passing a responsive-UI screenshot.",
+            tags=["SilentUboat", "Godot", "UI", "QA"],
+            memory_type="anti_pattern",
+        )
+
+        assert result.merged is True
+        assert result.merged_id == existing.id
+        assert result.dedup_method == "semantic"
+        assert result.dedup_similarity == pytest.approx(0.999, abs=0.01)
+
+    def test_below_threshold_is_not_merged(self, session, monkeypatch):
+        existing_title = "Some existing pattern"
+        new_title = "A different unrelated pattern"
+        vectors = {
+            existing_title: [1.0, 0.0, 0.0],
+            new_title: [0.5, 0.866, 0.0],  # cosine = 0.5
+        }
+        self._fake_embeddings(monkeypatch, vectors)
+
+        existing = Memory(
+            type=MemoryType.PATTERN.value, title=existing_title,
+            content="Content for the existing one.", tags=["a"],
+            embedding=vectors[existing_title],
+        )
+        session.add(existing)
+        session.commit()
+
+        result = run_quality_gate(
+            session, title=new_title,
+            content="Content for the new, unrelated one.", tags=["b"],
+            memory_type="pattern",
+        )
+        assert result.accepted is True
+        assert result.merged is False
+
+    def test_no_tag_overlap_required_for_semantic_match(self, session, monkeypatch):
+        """Unlike the lexical path, the semantic check has no tag-overlap
+        gate — two languages routinely tag the same fact differently."""
+        existing_title = "Existing fact in one language"
+        new_title = "Same fact, different words entirely"
+        vectors = {
+            existing_title: [1.0, 0.0, 0.0],
+            new_title: [0.999, 0.045, 0.0],
+        }
+        self._fake_embeddings(monkeypatch, vectors)
+
+        existing = Memory(
+            type=MemoryType.LESSON.value, title=existing_title,
+            content="Body text one.", tags=["czech-tag"],
+            embedding=vectors[existing_title],
+        )
+        session.add(existing)
+        session.commit()
+
+        result = run_quality_gate(
+            session, title=new_title, content="Body text two, same meaning.",
+            tags=["english-tag", "unrelated"], memory_type="lesson",
+        )
+        assert result.merged is True
+        assert result.merged_id == existing.id
+
+    def test_model_unavailable_is_a_safe_noop(self, session, monkeypatch):
+        """``embed_memory_text`` returning ``[]`` (no model loaded) must not
+        raise and must leave the write to proceed exactly as before this
+        check existed."""
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text",
+            lambda title, content, tags=None: [],
+        )
+        result = run_quality_gate(
+            session, title="A brand new memory title here",
+            content="Enough content to pass basic validation checks.",
+            tags=["x"], memory_type="pattern",
+        )
+        assert result.accepted is True
+        assert result.merged is False
+        assert result.embedding is None
+
+    def test_check_semantic_false_skips_the_probe_entirely(self, session, monkeypatch):
+        existing_title = "Existing bulk-imported pattern"
+        new_title = "Paraphrase of the bulk-imported pattern"
+        vectors = {
+            existing_title: [1.0, 0.0, 0.0],
+            new_title: [0.999, 0.045, 0.0],
+        }
+        called = {"n": 0}
+
+        def fake_embed(title, content, tags=None):
+            called["n"] += 1
+            return list(vectors.get(title, []))
+
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text", fake_embed
+        )
+        monkeypatch.setattr(
+            "memee.engine.embeddings.cosine_similarity",
+            lambda a, b: sum(x * y for x, y in zip(a, b)) if a and b else 0.0,
+        )
+
+        existing = Memory(
+            type=MemoryType.PATTERN.value, title=existing_title,
+            content="Bulk-imported content.", tags=["a"],
+            embedding=vectors[existing_title],
+        )
+        session.add(existing)
+        session.commit()
+
+        result = run_quality_gate(
+            session, title=new_title, content="Bulk-imported content, reworded.",
+            tags=["a"], memory_type="pattern", check_semantic=False,
+        )
+        assert result.merged is False
+        assert called["n"] == 0
+
+    def test_lexical_match_short_circuits_the_semantic_probe(self, session, monkeypatch):
+        """When the cheap lexical/tag path already finds a duplicate, the
+        (relatively) more expensive semantic probe never runs."""
+        called = {"n": 0}
+
+        def fake_embed(title, content, tags=None):
+            called["n"] += 1
+            return [1.0, 0.0, 0.0]
+
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text", fake_embed
+        )
+
+        existing = Memory(
+            type=MemoryType.PATTERN.value,
+            title="Always use timeout on HTTP requests",
+            content="Original", tags=["python"],
+        )
+        session.add(existing)
+        session.commit()
+
+        result = run_quality_gate(
+            session, title="Always use timeout on HTTP requests",
+            content="New info about timeout", tags=["python"],
+            memory_type="pattern",
+        )
+        assert result.merged is True
+        assert result.dedup_method == "lexical"
+        assert called["n"] == 0
+
+    def test_embedding_attached_to_result_for_caller_to_persist(self, session, monkeypatch):
+        """Even on a miss, the freshly-computed embedding comes back so a
+        caller can set it on the new row — the corpus starts embedded
+        instead of waiting for ``memee embed``/the next dream cycle."""
+        vec = [0.6, 0.8, 0.0]
+        monkeypatch.setattr(
+            "memee.engine.embeddings.embed_memory_text",
+            lambda title, content, tags=None: list(vec),
+        )
+        result = run_quality_gate(
+            session, title="A totally new memory with no siblings",
+            content="Nothing in the store is close to this at all.",
+            tags=["novel"], memory_type="pattern",
+        )
+        assert result.accepted is True
+        assert result.embedding == vec

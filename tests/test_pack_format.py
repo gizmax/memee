@@ -267,3 +267,72 @@ def test_stream_export_to_bytesio(session, tmp_path, isolated_ledger):
     bundle = pf.read_pack_from_bytes(raw)
     parsed = pf.parse_manifest(bundle.manifest_bytes)
     assert parsed.name == "streamy"
+
+
+# ── Untrusted pack cannot mint canon / critical (loop iter 4, agent L) ────────
+
+def test_safe_maturity_caps_untrusted_at_validated():
+    from memee.engine.packs import _safe_maturity
+
+    # An untrusted pack cannot ship canon or deprecated-but-active rows.
+    assert _safe_maturity("canon", trusted=False) == "validated"
+    assert _safe_maturity("deprecated", trusted=False) == "validated"
+    # Unknown enum value falls back to the safe default.
+    assert _safe_maturity("ELITE_GOD_MODE", trusted=False) == "validated"
+    # Lower rungs pass through untouched.
+    assert _safe_maturity("tested", trusted=False) == "tested"
+    # A trusted (signed + allowlisted) curated pack may ship canon.
+    assert _safe_maturity("canon", trusted=True) == "canon"
+
+
+def test_safe_severity_caps_untrusted_below_critical():
+    from memee.engine.packs import _safe_severity
+
+    # A critical AP propagates to every project; an untrusted pack is capped.
+    assert _safe_severity("critical", trusted=False) == "high"
+    # Unknown value → safe default.
+    assert _safe_severity("ULTRACRITICAL", trusted=False) == "medium"
+    # Lower severities pass through; a trusted pack keeps critical.
+    assert _safe_severity("high", trusted=False) == "high"
+    assert _safe_severity("critical", trusted=True) == "critical"
+
+
+def test_decompression_cap_rejects_gzip_bomb(monkeypatch):
+    """A tiny .memee that expands past the cap must be refused, not OOM."""
+    import gzip
+    import tarfile
+
+    # Patch the module-level cap directly (auto-restored) — no reload, so other
+    # tests keep the original pf class identities.
+    monkeypatch.setattr(pf, "_MAX_PACK_DECOMPRESSED_BYTES", 1024 * 1024)
+
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+        with tarfile.open(fileobj=gz, mode="w") as tar:
+            big = b"A" * (5 * 1024 * 1024)  # 5 MB, over the 1 MB cap
+            ti = tarfile.TarInfo("memories.jsonl")
+            ti.size = len(big)
+            tar.addfile(ti, io.BytesIO(big))
+            mi = tarfile.TarInfo("manifest.toml")
+            man = b'name="x"\n'
+            mi.size = len(man)
+            tar.addfile(mi, io.BytesIO(man))
+    data = buf.getvalue()
+    assert len(data) < 100 * 1024  # the bomb is tiny on the wire
+    with pytest.raises(ValueError, match="decompress"):
+        pf.read_pack_from_bytes(data)
+
+
+def test_read_pack_from_bytes_rejects_non_gzip_as_valueerror():
+    """A junk / non-gzip .memee must raise ValueError (not a raw
+    gzip.BadGzipFile OSError) so CLI pack verify/install surface a clean error
+    instead of a traceback (loop iter 8, agent V)."""
+    with pytest.raises(ValueError, match="not a valid .memee pack"):
+        pf.read_pack_from_bytes(b"this is definitely not a gzip file")
+
+
+def test_read_pack_rejects_non_gzip_file(tmp_path):
+    junk = tmp_path / "x.memee"
+    junk.write_bytes(b"ag\x00 junk bytes here")
+    with pytest.raises(ValueError, match="not a valid .memee pack"):
+        pf.read_pack(junk)

@@ -25,6 +25,7 @@ import time
 # on Python 3.14 — exactly the "hang" symptom release_process.md
 # documented. The test exercises throughput and outcome metrics; it
 # doesn't need the search event log. Set BEFORE any memee import.
+_TELEMETRY_BEFORE = os.environ.get("MEMEE_TELEMETRY")
 os.environ.setdefault("MEMEE_TELEMETRY", "0")
 
 import pytest  # noqa: E402
@@ -43,6 +44,17 @@ from memee.engine.search import search_memories
 from memee.storage.models import (
     AntiPattern, MaturityLevel, Memory, MemoryType, MemoryValidation, Project, ProjectMemory,
 )
+
+# Imports are done: do not leave telemetry off for the files collected next.
+if _TELEMETRY_BEFORE is None:
+    os.environ.pop("MEMEE_TELEMETRY", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_search_telemetry(monkeypatch):
+    monkeypatch.setenv("MEMEE_TELEMETRY", "0")
+
+from tests.perf_budget import assert_within_budget  # noqa: E402
 
 random.seed(2026)
 
@@ -677,4 +689,4 @@ class TestMegaCorp:
 
         # Sanity ceiling, not a perf SLO. Bumped in 1.0.5 after atomic
         # savepoints + FK cascade work added small constants per iteration.
-        assert elapsed < 600, f"Should complete in <10min, took {elapsed:.1f}s"
+        assert_within_budget(elapsed, 600, "MegaCorp simulation")

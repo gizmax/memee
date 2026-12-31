@@ -2,7 +2,7 @@
 
 import pytest
 
-from memee.engine.dream import _boost_connected_memories, run_dream_cycle
+from memee.engine.dream import _count_well_connected_memories, run_dream_cycle
 from memee.engine.inheritance import compute_stack_similarity, inherit_memories
 from memee.engine.predictive import scan_all_projects, scan_project_for_warnings
 from memee.engine.propagation import propagate_memory, run_propagation_cycle
@@ -665,12 +665,24 @@ for row in cursor.fetchall():
 
 
 def test_dream_boost_bounded_with_many_weak_neighbors(session):
-    """20 weak neighbors must not inflate confidence past a reasonable cap.
+    """20 weak neighbors must never mutate confidence, however many dream
+    passes run.
 
-    Before the fix, `boost = 0.02 * avg_signal * len(neighbor_confs)` scaled
-    linearly in the neighbor count: a TESTED memory at 0.6 with 20 neighbors
-    at conf 0.46 and strength 0.4 gained ~0.074 per dream pass, i.e. ~0.37
-    across 5 cycles, reaching ~0.97 with no new validation evidence.
+    Historically (pre v2.4.23) `boost = 0.02 * avg_signal * len(neighbor_confs)`
+    was added straight onto ``confidence_score``, scaling linearly in the
+    neighbor count: a TESTED memory at 0.6 with 20 neighbors at conf 0.46
+    and strength 0.4 gained ~0.074 per dream pass, i.e. ~0.37 across 5
+    cycles, reaching ~0.97 with no new validation evidence — and because
+    ``confidence._backfill_alpha_beta`` re-seeds alpha/beta from whatever
+    confidence_score currently holds for a zero-evidence row, that inflated
+    number got laundered into alpha/beta as if it were real evidence on the
+    next posterior update (the exact alpha≈1.98/beta≈0.02 signature the
+    ``recalibrate`` repair command detects and fixes).
+
+    The connectivity signal is real (a dense, confident neighbourhood) but
+    it is not validation evidence, so the fix makes this pass read-only:
+    it must count the well-connected memory without writing anything to
+    confidence_score / alpha / beta.
     """
     target = Memory(
         type=MemoryType.PATTERN.value,
@@ -708,15 +720,18 @@ def test_dream_boost_bounded_with_many_weak_neighbors(session):
         )
     session.commit()
 
+    counts = []
+    alpha_before, beta_before = target.alpha, target.beta
     for _ in range(5):
-        _boost_connected_memories(session)
+        counts.append(_count_well_connected_memories(session))
     session.commit()
 
     session.refresh(target)
-    # With len_factor capped at 5, per-pass boost ≈ 0.02 * 0.184 * 5 ≈ 0.018,
-    # so after 5 passes ≈ 0.69. Assert we stayed well under the pre-fix runaway.
-    assert target.confidence_score < 0.75, (
-        f"Dream mode inflated confidence past bound: got {target.confidence_score:.3f}"
+    # No mutation whatsoever, across any number of passes.
+    assert target.confidence_score == 0.6, (
+        f"Dream connectivity pass mutated confidence: got {target.confidence_score:.3f}"
     )
-    # Sanity: boost did still apply (some movement), just bounded.
-    assert target.confidence_score > 0.6
+    assert target.alpha == alpha_before
+    assert target.beta == beta_before
+    # Sanity: the pass still recognises the memory as well-connected.
+    assert all(c >= 1 for c in counts)

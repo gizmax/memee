@@ -1,13 +1,8 @@
-"""Plugin hooks — extension points the paid `memee-team` package plugs into.
+"""Extension points for another package.
 
-The OSS `memee` package is a single-user product. Multi-user concerns
-(identity, team/org scoping, promotion, audit log) live in the `memee-team`
-package, which is proprietary and licence-gated.
-
-On import, `memee_team` calls `memee.plugins.register(...)` to override
-the single-user defaults defined here. If `memee-team` is not installed,
-the defaults in this module are used and everything operates as a
-single-user product.
+Sharing with a team does not use them (see :mod:`memee.team`). In particular,
+``visible_memories`` filters search only, not every way to read a memory:
+it is not an access control and must not carry one.
 
 Available hooks:
     - `current_user_id` — returns an opaque user identifier or None
@@ -133,9 +128,7 @@ class LicenseRequiredError(Exception):
 def _default_promote(session, memory_id: str, target_scope: str, user_id=None):
     """OSS: promotion across scopes is a team-tier feature."""
     raise LicenseRequiredError(
-        "Promoting memories to team or org scope requires Memee Team.\n"
-        "The OSS version is single-user: every memory is personal.\n"
-        "Get a licence at https://memee.eu/#pricing and install `memee-team`."
+        "To share a note with your team, use: memee team share <id>"
     )
 
 
@@ -144,8 +137,84 @@ def _default_can_promote(memory, target_scope: str, user=None) -> bool:
     return False
 
 
+def classify_memory(memory) -> None:
+    """Set ``realm`` / ``sensitivity`` on a fresh Memory from its content (F1).
+
+    Write-time routing: infer the realm (professional / personal / project) and
+    the sensitivity (public → secret) from the memory's title + content, but
+    **never overwrite a value the caller set explicitly**. SQLAlchemy column
+    defaults apply at flush, so before flush an unset ``realm``/``sensitivity``
+    is ``None`` — that is exactly the "caller did not choose" signal.
+
+    Kept as a standalone function (not only inside ``_default_on_record``) so
+    an integrator that overrides ``on_record`` for its own audit trail can call
+    it explicitly and keep classification working.
+    """
+    from memee.redaction import classify_sensitivity
+    from memee.storage.realms import classify_realm
+
+    text = f"{getattr(memory, 'title', '') or ''}\n{getattr(memory, 'content', '') or ''}"
+    if getattr(memory, "realm", None) is None:
+        memory.realm = classify_realm(text)
+    if getattr(memory, "sensitivity", None) is None:
+        memory.sensitivity = classify_sensitivity(text)
+
+
+def check_write_allowed(memory, session=None) -> tuple[bool, str | None]:
+    """Gate a write against the active brain's realm policy (F4).
+
+    Returns ``(True, None)`` when the memory may be stored, or
+    ``(False, reason)`` when its realm is disabled by the brain policy — the
+    Memee Pro case where an admin has turned the personal realm OFF org-wide
+    (``allowed_realms`` without ``"personal"``). The write path should abort
+    with ``reason`` when this returns False.
+
+    Call this *after* ``plugins.call("on_record", memory)`` so classification
+    has already set ``memory.realm``. It is deliberately fail-open: if the
+    realm is still unclassified, or no ``session`` is available to read the
+    policy, or the read fails, the write is allowed — so the OSS single-user
+    product (personal edition, every realm allowed) sees no behaviour change
+    and a policy hiccup never blocks a legitimate write.
+
+    ``session`` is required to read the per-brain policy; when omitted the
+    check is a no-op. The registered ``on_record`` hook does not carry a
+    session, so this is a separate function the write path calls explicitly.
+    """
+    realm = getattr(memory, "realm", None)
+    if realm is None or session is None:
+        return True, None
+    try:
+        from memee.storage.realms import current_brain_policy, realm_allowed
+        policy = current_brain_policy(session)
+    except Exception:
+        return True, None
+    realm_value = str(getattr(realm, "value", realm))
+    # The effective policy is the brain's policy AND the active edition's
+    # defaults: MEMEE_EDITION=pro disables the personal realm org-wide even
+    # when no explicit pro policy was written to the brain row yet.
+    edition_ok = True
+    try:
+        from memee.edition import current_edition, edition_defaults
+        edition_allowed = edition_defaults(current_edition(session))["allowed_realms"]
+        edition_ok = realm_value in edition_allowed
+    except Exception:
+        edition_ok = True
+    if realm_allowed(policy, realm_value) and edition_ok:
+        return True, None
+    return False, (
+        f"The {realm_value} realm is disabled by your organization's policy. "
+        "This memory was not recorded. Ask an administrator to enable the "
+        f"{realm_value} realm on this brain if it should be stored."
+    )
+
+
 def _default_on_record(memory) -> None:
-    """OSS: no-op. memee-team hooks audit trail here."""
+    """OSS default: classify realm + sensitivity at write time (F1).
+
+    memee-team overrides this for its audit trail; when it does it should call
+    ``memee.plugins.classify_memory(memory)`` so classification still runs.
+    """
+    classify_memory(memory)
     return None
 
 

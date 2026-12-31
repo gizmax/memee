@@ -146,11 +146,19 @@ def select_verify_candidates(
     # Pull the canon pool first; in production this is a small set
     # relative to the memory store (canon is the top tier of the
     # maturity ladder). Sort + cap is fine in Python at this size.
-    canon = (
-        session.query(Memory)
-        .filter(Memory.maturity == MaturityLevel.CANON.value)
-        .all()
-    )
+    from memee.storage.brains import active_brain
+    from memee.storage.staging import active_memories
+
+    # Scope to the active brain: Layer 0.7 renders these bodies into the
+    # briefing, and it fires on every task, so a missing brain filter would
+    # surface one brain's canon body in another brain's brief on any prompt.
+    canon = active_brain(
+        active_memories(
+            session.query(Memory).filter(
+                Memory.maturity == MaturityLevel.CANON.value
+            )
+        )
+    ).all()
     scored = [(m, _verify_score(m, now)) for m in canon]
     scored = [(m, s) for m, s in scored if s > 0]
     scored.sort(key=lambda pair: pair[1], reverse=True)

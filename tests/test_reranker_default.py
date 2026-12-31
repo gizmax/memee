@@ -185,3 +185,37 @@ def test_doctor_no_cache_reports_actionable_hint(monkeypatch, tmp_path, capsys):
     assert "rerank: disabled" in out
     assert "memee[rerank]" in out
     assert "memee embed --download-rerank" in out
+
+
+def test_rerank_stamps_total_score_matching_new_order(monkeypatch):
+    """The reranker must write total_score so consumers that re-sort by it
+    (citations.rank, review) keep the post-rerank order instead of reverting to
+    the heuristic order (loop iter 7, agent S)."""
+    from types import SimpleNamespace
+
+    from memee.engine import reranker as rr
+
+    class _Stub:
+        def predict(self, pairs):
+            # Lift the 'relevant' doc regardless of its heuristic total_score.
+            return [5.0 if "relevant" in text else -2.0 for _q, text in pairs]
+
+    monkeypatch.setattr(rr, "_try_load", lambda name: _Stub())
+
+    r = rr.CrossEncoderReranker(model_name="stub-model", top_k=10)
+    assert r.is_enabled()
+
+    cands = [
+        {"memory": SimpleNamespace(title="An unrelated heuristic winner",
+                                   content="nothing to see"), "total_score": 0.90},
+        {"memory": SimpleNamespace(title="The truly relevant answer",
+                                   content="relevant content here"), "total_score": 0.10},
+    ]
+    out = r.rerank("the query", cands)
+
+    # The relevant doc is first now...
+    assert "relevant" in out[0]["memory"].title
+    # ...and its total_score reflects that (higher than the demoted one), so a
+    # downstream sort by total_score preserves the rerank rather than undoing it.
+    assert out[0]["total_score"] > out[1]["total_score"]
+    assert out[0]["features"]["pre_rerank_total"] == 0.10

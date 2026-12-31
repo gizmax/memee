@@ -119,6 +119,7 @@ def bench_env(session, org):
     return session, projects, org
 
 
+@pytest.mark.perf
 class TestRawPerformance:
     """Raw speed benchmarks: insert, search, lifecycle operations."""
 
@@ -322,7 +323,7 @@ class TestRawPerformance:
         print(f"\n  DREAM MODE: {elapsed:.3f}s for 500 memories")
         print(f"    Connections: {stats['connections_created']}")
         print(f"    Contradictions: {stats['contradictions_found']}")
-        print(f"    Boosts: {stats['confidence_boosts']}")
+        print(f"    Well-connected: {stats['well_connected']}")
         print(f"    Promotions: {stats['promotions_applied']}")
 
 

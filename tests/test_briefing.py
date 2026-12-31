@@ -100,6 +100,29 @@ class TestBriefing:
         result = briefing(session, "/tmp/test-project")
         assert "FastAPI" in result
 
+    def test_footer_count_excludes_staged_and_deprecated(self, session):
+        """The CLAUDE.md-injected footer must advertise only in-circulation,
+        active-brain rows — not staged drafts or retired canon (loop iter 6)."""
+        from memee.storage.staging import STATUS_STAGED
+
+        def _canon(title, **kw):
+            kw.setdefault("maturity", MaturityLevel.CANON.value)
+            return Memory(type=MemoryType.PATTERN.value, title=title,
+                          content="a body long enough to pass the gate", tags=["a"],
+                          **kw)
+
+        session.add_all([
+            _canon("Active canon rule one here"),
+            _canon("Active canon rule two here"),
+            _canon("Deprecated rule here now", maturity=MaturityLevel.DEPRECATED.value),
+            _canon("Staged canon draft here", status=STATUS_STAGED),
+        ])
+        session.commit()
+
+        result = briefing(session)
+        # 2 active canon in circulation — not the 4 total rows.
+        assert "2 memories, 2 canon" in result, result
+
     def test_briefing_compact(self, briefing_env):
         session, proj, org = briefing_env
         full = briefing(session, "/tmp/test-project", compact=False)

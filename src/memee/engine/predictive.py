@@ -28,6 +28,7 @@ from memee.storage.models import (
     Project,
     ProjectMemory,
 )
+from memee.storage.staging import active_clause as _staging_active_clause
 
 
 _SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
@@ -123,12 +124,28 @@ def scan_project_for_warnings(
     }
 
     # Load only candidate anti-patterns (plus CRITICAL which apply to all)
+    #
+    # F1: only professional, non-sensitive anti-patterns are pushed across
+    # projects — a personal / above-ceiling row must never reach another
+    # project (critical severity otherwise bypasses the tag filter and would
+    # broadcast it everywhere). Also add ``brain_clause()``: this candidate
+    # query historically ignored the brain namespace, leaking one brain's
+    # anti-patterns into another's projects (audit item 4).
+    from memee.engine.realm_filter import REALM_PROFESSIONAL, sharing_filters
+    from memee.storage.brains import brain_clause
+
     candidates_q = (
         session.query(Memory, AntiPattern)
         .join(AntiPattern, AntiPattern.memory_id == Memory.id)
         .filter(
             Memory.maturity != MaturityLevel.DEPRECATED.value,
             Memory.confidence_score >= min_confidence,
+            # v2.4.21: staged anti-patterns stay out of the predictive
+            # push — critical severity bypasses the tag filter, so an
+            # un-reviewed one would otherwise reach every project.
+            _staging_active_clause(),
+            brain_clause(),
+            *sharing_filters(session, realms=[REALM_PROFESSIONAL]),
         )
     )
     if tagged_ids:

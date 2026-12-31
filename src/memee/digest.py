@@ -352,9 +352,11 @@ def format_digest_notice() -> str | None:
     # try/except — DB lock, missing tables on a brand-new install, even
     # an unexpected SQLAlchemy error — all collapse to "no digest".
     try:
-        from memee.storage.database import get_engine, get_session, init_db
+        from memee.storage.database import get_engine, get_session, init_db_fast
 
-        engine = init_db(get_engine())
+        # Runs inside the brief hook: skip the bootstrap when the schema
+        # stamp says the DB is current (storage.database.init_db_fast).
+        engine = init_db_fast(get_engine())
         session = get_session(engine)
         try:
             since = now - timedelta(days=DIGEST_INTERVAL_DAYS)

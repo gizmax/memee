@@ -70,14 +70,24 @@ from memee.engine.models import get_model_family
 from memee.storage.models import MaturityLevel, Memory
 
 
+#: Pseudo-count used when a row carries a confidence but no counted evidence.
+#: Small on purpose: it must reproduce the stored confidence without pretending
+#: the row has been validated twenty times.
+_PRIOR_PSEUDO_COUNT = 2.0
+#: Beta shapes must stay strictly positive at the extremes (conf → 0 or 1).
+_MIN_SHAPE = 0.02
+
+
 def _backfill_alpha_beta(memory: Memory) -> None:
     """Map legacy ``confidence_score`` + evidence counts to (α, β).
 
-    Runs whenever a row still has α/β at the schema default (1.0, 1.0)
-    *and* has accumulated validation history. Choosing
-    ``α = conf·n + 1`` and ``β = (1-conf)·n + 1`` makes
-    ``α/(α+β) = conf`` exactly while preserving the right amount of
-    evidence (``α + β - 2 = n``).
+    Runs whenever a row still has α/β at the schema default (1.0, 1.0).
+    With counted history, ``α = conf·n + 1`` / ``β = (1-conf)·n + 1``
+    preserves the right amount of evidence (``α + β - 2 = n``). Without
+    it — a pack-installed or imported row that was born with a
+    confidence — the shapes are seeded from the confidence itself at a
+    small pseudo-count so the posterior mean *is* the stored
+    confidence; see the body.
 
     v2.4.2 simplification: the previous per-instance flag was a perf
     optimisation to skip the cheap n-check on hot paths. It caused a
@@ -86,15 +96,70 @@ def _backfill_alpha_beta(memory: Memory) -> None:
     backfill never re-ran. The two clamp checks below cost <1µs each
     so the flag isn't worth the foot-gun.
     """
-    n = (memory.validation_count or 0) + (memory.invalidation_count or 0)
-    if n <= 0:
-        return
-    if (memory.alpha or 0) > 1.0 + 1e-9 or (memory.beta or 0) > 1.0 + 1e-9:
-        # Already migrated — nothing to do.
+    alpha = float(memory.alpha or 1.0)
+    beta = float(memory.beta or 1.0)
+    # "Nothing has been observed yet" = the shapes still hold no more mass than
+    # a prior: the schema default (1, 1) or a confidence seed (below), which
+    # sums to ``_PRIOR_PSEUDO_COUNT``. Every real update — hard or soft — adds
+    # at least ``soft_invalidation_weight`` (0.25), so an accumulating row is
+    # never mistaken for an un-migrated one and never re-seeded over.
+    if alpha + beta > _PRIOR_PSEUDO_COUNT + _MIN_SHAPE + 1e-9:
+        # Already migrated / already carrying evidence — nothing to do.
         return
     conf = float(memory.confidence_score or 0.5)
-    memory.alpha = max(1.0, conf * n + 1.0)
-    memory.beta = max(1.0, (1.0 - conf) * n + 1.0)
+    n = (memory.validation_count or 0) + (memory.invalidation_count or 0)
+    if n > 0:
+        memory.alpha = max(1.0, conf * n + 1.0)
+        memory.beta = max(1.0, (1.0 - conf) * n + 1.0)
+        return
+
+    # No counted history, but a confidence that did not come from nowhere: a
+    # pack-installed canon rule, an imported row, anything whose score was set
+    # at write time. Returning here left α=β=1 — the *uniform* prior, mean 0.5
+    # — so the very next soft nudge recomputed the posterior mean from 0.5 and
+    # a 0.95 memory came back at 0.6. A "yes, still true" that DEMOTES the
+    # memory it confirmed is worse than not asking.
+    #
+    # So seed the prior at the confidence the row already claims, with a
+    # deliberately small pseudo-count (``_PRIOR_PSEUDO_COUNT`` = 2, i.e. two
+    # observations' worth of belief): α = conf·N, β = (1−conf)·N gives
+    # α/(α+β) = conf exactly, so the nudge moves *from where the memory was*
+    # instead of resetting it, and the small N keeps real evidence dominant.
+    # Both shapes stay strictly positive (a Beta needs α, β > 0; neither is
+    # floored at 1, which would re-introduce the same mean distortion).
+    if abs(conf - 0.5) < 1e-9:
+        return  # the uniform prior already says exactly this
+    n_prior = _PRIOR_PSEUDO_COUNT
+    memory.alpha = max(_MIN_SHAPE, conf * n_prior)
+    memory.beta = max(_MIN_SHAPE, (1.0 - conf) * n_prior)
+
+
+#: Maturity rungs in order. ``deprecated`` is deliberately absent: it is a
+#: verdict, not a rung, and always wins when re-evaluation returns it.
+_MATURITY_RANK = {
+    MaturityLevel.HYPOTHESIS.value: 0,
+    MaturityLevel.TESTED.value: 1,
+    MaturityLevel.VALIDATED.value: 2,
+    MaturityLevel.CANON.value: 3,
+}
+
+
+def _no_demotion(before: str | None, after: str) -> str:
+    """The re-evaluated maturity, unless it would demote on positive evidence.
+
+    ``evaluate_maturity`` reads the *diversity* gates (project_count,
+    model_count) as well as the posterior, and a soft validation deliberately
+    touches neither. So a row that arrived already mature but with no counted
+    breadth — every pack-installed canon rule, every import — re-evaluates to
+    ``hypothesis`` and a "yes, still true" silently demoted the thing it
+    confirmed. Confirming a memory may promote it; it must never retire it.
+    """
+    if after == MaturityLevel.DEPRECATED.value:
+        return after
+    if before is None:
+        return after
+    return after if _MATURITY_RANK.get(after, -1) >= _MATURITY_RANK.get(before, -1) \
+        else before
 
 
 def _posterior_mean(memory: Memory) -> float:
@@ -102,6 +167,69 @@ def _posterior_mean(memory: Memory) -> float:
     a = float(memory.alpha or 1.0)
     b = float(memory.beta or 1.0)
     return a / (a + b)
+
+
+def confidence_from_posterior(memory: Memory) -> float:
+    """Public, read-only ``confidence_score`` derived from (α, β).
+
+    ``confidence_score`` must always be the posterior mean — never a value
+    assigned directly by anything outside ``update_confidence`` /
+    ``soft_validate`` / ``soft_invalidate`` / the initial write-time seed
+    (``quality_gate.run_quality_gate`` → ``Memory(confidence_score=...)``).
+    This is the single derivation those callers already use internally
+    (clamped the same way); exposed publicly so ``memee recalibrate`` and
+    anything else auditing the posterior does not need to reimplement or
+    reach for the private ``_posterior_mean``.
+    """
+    return max(0.01, min(0.99, _posterior_mean(memory)))
+
+
+def has_real_evidence(memory: Memory) -> bool:
+    """True once a memory has been touched by an actual validate/invalidate
+    event — the only thing that should ever move α/β beyond the initial
+    write-time seed."""
+    return bool((memory.validation_count or 0) or (memory.invalidation_count or 0))
+
+
+def is_unseeded_prior(memory: Memory) -> bool:
+    """True when α/β still sum to (about) the zero-evidence seed weight.
+
+    ``_backfill_alpha_beta`` seeds a fresh, zero-evidence memory's (α, β)
+    from its ``confidence_score`` at exactly ``_PRIOR_PSEUDO_COUNT`` (2.0)
+    pseudo-observations — the same total the un-migrated schema default
+    (1.0, 1.0) carries. A row whose evidence counters are both zero AND
+    whose α+β is still at that seed weight has *never* accumulated real
+    validation/invalidation evidence: its α/β (and therefore its
+    ``confidence_score``) reflect nothing but whatever was last written
+    into ``confidence_score`` directly — legitimately at record time, or
+    illegitimately by a bug like the pre-v2.4.23 dream connectivity boost
+    (see ``dream._count_well_connected_memories``). This is the detector
+    ``memee recalibrate`` uses to find rows worth resetting to an honest
+    prior; a genuinely evidence-scaled seed (e.g. import cluster
+    consolidation via ``import_cluster.seed_confidence_evidence``, which
+    seeds α+β = cluster_size + 2) sits well above this threshold and is
+    left alone.
+    """
+    if has_real_evidence(memory):
+        return False
+    total = float(memory.alpha or 0.0) + float(memory.beta or 0.0)
+    return abs(total - _PRIOR_PSEUDO_COUNT) < (10 * _MIN_SHAPE)
+
+
+def seed_zero_evidence_prior(memory: Memory, confidence: float) -> None:
+    """Seed (α, β, confidence_score) for a zero-evidence memory to the
+    honest small-pseudo-count prior implied by ``confidence``.
+
+    Mirrors ``_backfill_alpha_beta``'s confidence-seed branch exactly
+    (``α = conf·N``, ``β = (1−conf)·N``, ``N = _PRIOR_PSEUDO_COUNT``) so
+    the posterior mean is precisely ``confidence`` while still carrying
+    only the seed's tiny amount of evidence. Used by ``memee recalibrate``
+    to reset rows ``is_unseeded_prior`` flags as corrupted.
+    """
+    conf = max(0.01, min(0.99, float(confidence)))
+    memory.alpha = max(_MIN_SHAPE, conf * _PRIOR_PSEUDO_COUNT)
+    memory.beta = max(_MIN_SHAPE, (1.0 - conf) * _PRIOR_PSEUDO_COUNT)
+    memory.confidence_score = conf
 
 
 # ── FSRS-light per-memory decay (v2.4.5 — Tier 1.5) ────────────────
@@ -307,6 +435,10 @@ def update_confidence(
         if project_id and is_new_project:
             validated_ids.append(project_id)
             memory.validated_project_ids = list(validated_ids)
+            # project_count is the cross-project *validation* breadth the
+            # maturity gate reads. It must advance only when a new project
+            # VALIDATES — see the invalidation branch, which must not touch it.
+            memory.project_count = (memory.project_count or 0) + 1
     else:
         # Invalidation: β += w. Weighting mirrors validation so a
         # cross-project negative carries as much evidence as a cross-
@@ -322,9 +454,11 @@ def update_confidence(
         memory.beta = float(memory.beta or 1.0) + weight
         memory.confidence_score = max(0.01, min(0.99, _posterior_mean(memory)))
         memory.invalidation_count = (memory.invalidation_count or 0) + 1
-
-    if is_new_project:
-        memory.project_count = (memory.project_count or 0) + 1
+        # NB: project_count is NOT advanced here. An invalidation from a new
+        # project is negative evidence; counting it as cross-project *validation*
+        # breadth promoted rejected memories to VALIDATED (the maturity gate
+        # reads project_count). The β cross-project weighting above still lets a
+        # cross-project negative carry full evidence into confidence.
 
     # Track unique VALIDATOR model families via denormalized list.
     # Bug 4 fix: only validators accrue into model_families_seen. The author's
@@ -426,6 +560,33 @@ def soft_validate(memory: Memory, weight: float | None = None) -> float:
     w = max(0.0, float(w))
     _backfill_alpha_beta(memory)
     memory.alpha = float(memory.alpha or 1.0) + w
+    memory.confidence_score = max(0.01, min(0.99, _posterior_mean(memory)))
+    memory.maturity = _no_demotion(memory.maturity, evaluate_maturity(memory))
+    return memory.confidence_score
+
+
+def soft_invalidate(memory: Memory, weight: float | None = None) -> float:
+    """Record *soft* negative evidence — the mirror of :func:`soft_validate`.
+
+    A memory that is surfaced in a search but *passed over* (the agent accepted
+    a different result) is weak evidence it isn't earning its keep. So bump the
+    Beta posterior's β by a fractional ``weight`` (default
+    :attr:`settings.soft_invalidation_weight`, 0.25 — gentler than a validation:
+    being ignored once is weaker than being applied once). Confidence drifts
+    down gently with repeated passing-over; a persistently-ignored memory
+    eventually crosses the lifecycle's auto-deprecate floor and fades.
+
+    Like ``soft_validate`` it leaves ``validation_count`` / ``invalidation_count``
+    / ``project_count`` untouched — those hard gates are reserved for genuine
+    outcome-backed evidence, so a single-user install can't demote canon just by
+    scrolling past it.
+    """
+    from memee.config import settings as s
+
+    w = s.soft_invalidation_weight if weight is None else weight
+    w = max(0.0, float(w))
+    _backfill_alpha_beta(memory)
+    memory.beta = float(memory.beta or 1.0) + w
     memory.confidence_score = max(0.01, min(0.99, _posterior_mean(memory)))
     memory.maturity = evaluate_maturity(memory)
     return memory.confidence_score
@@ -592,6 +753,38 @@ def _sprt_enabled() -> bool:
     )
 
 
+def _canon_explicit_ok(memory: Memory) -> bool:
+    """Canon needs explicit evidence; see ``behavioral.canon_evidence_ok``.
+
+    Deliberately NOT behind the behavioural kill switch: switching collection
+    off must not loosen a guard.
+    """
+    try:
+        from memee.engine.behavioral import canon_evidence_ok
+
+        return canon_evidence_ok(memory)
+    except Exception:  # pragma: no cover - fail toward the conservative side
+        return False
+
+
+def _behavioural_breadth(memory: Memory) -> tuple[bool, int]:
+    try:
+        from memee.engine.behavioral import validated_breadth
+
+        return validated_breadth(memory)
+    except Exception:  # pragma: no cover
+        return False, 0
+
+
+def _personal_rung(memory: Memory, c: float) -> str | None:
+    try:
+        from memee.engine.personal_ladder import personal_rung
+
+        return personal_rung(memory, c)
+    except Exception:  # pragma: no cover - fail toward no promotion
+        return None
+
+
 def evaluate_maturity(memory: Memory) -> str:
     """Evaluate maturity level based on confidence + breadth.
 
@@ -688,23 +881,54 @@ def evaluate_maturity(memory: Memory) -> str:
         statistical_canon_gate
         and memory.project_count >= s.canon_min_projects
         and (not is_llm_sourced or canon_quarantine_lifted)
+        # Behavioural evidence (engine/behavioral.py) may move α, but canon
+        # must stand on explicit evidence alone: the gate is re-checked with
+        # the behavioural share of α removed. No ledger rows -> trivially true.
+        and _canon_explicit_ok(memory)
     ):
         return MaturityLevel.CANON.value
 
+    # Personal edition: a second way up, in time and independent sessions
+    # (engine/personal_ladder.py). Only ever adds a rung the org ladder above
+    # and below did not give; Pro never reaches it.
+    personal = _personal_rung(memory, c)
+    if personal == MaturityLevel.CANON.value:
+        return personal
+
     # Validated: good confidence + multiple projects.
     # LLM sources require quarantine to be lifted (cross-model OR cross-project).
+    projects_ok = (memory.project_count or 0) >= s.validated_min_projects
+    behavioural_projects = 0
+    if not projects_ok and c >= s.validated_min_confidence:
+        # Behavioural breadth (>= N distinct projects, or >= M distinct
+        # sessions on distinct days) stands in for counted project breadth,
+        # but only ever up to ``validated`` - never canon.
+        projects_ok, behavioural_projects = _behavioural_breadth(memory)
     if (
         c >= s.validated_min_confidence
-        and memory.project_count >= s.validated_min_projects
-        and (not is_llm_sourced or quarantine_lifted)
+        and projects_ok
+        and (
+            not is_llm_sourced
+            or quarantine_lifted
+            or behavioural_projects >= 2
+        )
     ):
         return MaturityLevel.VALIDATED.value
+    if personal == MaturityLevel.VALIDATED.value:
+        return personal
 
     # Tested: has been touched by at least one validation OR invalidation
     # event. "Tested" doesn't assert the memory works — it asserts the memory
     # has been exercised in the real world. An invalidation is as much proof
     # of exercise as an application. (LLM can reach tested, just not higher.)
     if touch_events >= s.tested_min_applications:
+        return MaturityLevel.TESTED.value
+
+    # A consolidated rule derived independently in several sessions on
+    # several days has been exercised too (engine/consolidate.py).
+    from memee.engine.consolidate import derivation_rung
+
+    if derivation_rung(memory) == MaturityLevel.TESTED.value:
         return MaturityLevel.TESTED.value
 
     return MaturityLevel.HYPOTHESIS.value

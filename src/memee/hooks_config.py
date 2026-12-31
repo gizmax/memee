@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,6 +45,55 @@ from pathlib import Path
 # without touching anyone else's commands. Must be a JSON-friendly key; we
 # attach it on every command dict we write.
 MEMEE_MARK = "_memee"
+
+#: Seconds Claude Code waits for a ``memee brief`` hook before killing it.
+BRIEF_HOOK_TIMEOUT = 10
+
+
+def _hook_memee_command() -> str:
+    """The ``memee`` executable to spawn from a hook, shell-quoted.
+
+    Resolved to an absolute path when memee isn't on the global PATH, because
+    Claude Code runs hooks through ``/bin/sh`` with no venv on PATH. Falls back
+    to the bare name if resolution fails (its own quoting is a no-op there).
+    """
+    import shlex
+
+    try:
+        from memee.doctor_clients import resolve_memee_command
+
+        return shlex.quote(resolve_memee_command())
+    except Exception:  # pragma: no cover — never let this break hook install
+        return "memee"
+
+
+HOOK_CLIENT_NAME = "memee-hook-brief"
+
+
+def _hook_brief_command(memee_cmd: str) -> str | None:
+    """The thin hook client (``memee-hook-brief``), shell-quoted, or ``None``.
+
+    Looked up beside the resolved ``memee`` first (same venv/bin), then on
+    PATH. ``None`` when it is not installed — an editable install made before
+    the entry point existed — so the hook keeps ``memee brief`` rather than
+    pointing at a command that does not exist.
+    """
+    import shlex
+    import shutil
+
+    try:
+        exe = HOOK_CLIENT_NAME + (".exe" if os.name == "nt" else "")
+        unquoted = shlex.split(memee_cmd)[0] if memee_cmd else ""
+        if os.path.isabs(unquoted):
+            beside = os.path.join(os.path.dirname(unquoted), exe)
+            if os.path.exists(beside):
+                return shlex.quote(beside)
+        found = shutil.which(HOOK_CLIENT_NAME)
+        if found:
+            return shlex.quote(os.path.realpath(found))
+    except Exception:  # pragma: no cover — never let this break hook install
+        return None
+    return None
 
 
 def memee_hook_definitions() -> dict[str, list[dict]]:
@@ -62,17 +112,46 @@ def memee_hook_definitions() -> dict[str, list[dict]]:
     also written to stdout — Claude Code shows the briefing to the agent
     on the next turn. If the client doesn't render hook stdout we still
     pay nothing: the briefing runs against the local DB and exits.
+
+    The ``memee`` in each command is resolved to an absolute path when it is
+    not on the global PATH: Claude Code runs hooks via ``/bin/sh``, which does
+    NOT inherit a ``pip install -e`` venv's bin — a bare ``memee`` then fails
+    with "command not found" and the hook silently does nothing.
     """
+    m = _hook_memee_command()
+    # The brief hooks go through the thin client when it is installed: it
+    # asks the running server (model warm, vector routing) and falls back to
+    # the same `memee brief --fast` in-process. Same flags either way.
+    hb = _hook_brief_command(m)
+    brief_cmd = hb if hb else f"{m} brief"
     return {
         "SessionStart": [
             {
                 "type": "command",
                 "command": (
-                    'memee brief --project "$CLAUDE_PROJECT_DIR" '
-                    "--format compact --budget 300"
+                    f'{brief_cmd} --project "$CLAUDE_PROJECT_DIR" '
+                    "--format compact --budget 300 --fast"
                 ),
+                # A brief is a few hundred ms; a locked DB or a cold disk
+                # must not hold the session start. Claude Code kills the
+                # hook at the timeout and carries on without it.
+                "timeout": BRIEF_HOOK_TIMEOUT,
                 MEMEE_MARK: True,
-            }
+            },
+            # Catch-up miner. SessionEnd (below) fires only on a clean
+            # exit — a closed window, Ctrl-C, a crash or a laptop sleep
+            # never trigger it, and on the real machine that left 57 of 61
+            # transcripts unmined. At the next session start this mines the
+            # oldest unhandled transcripts, bounded (--max 5 / 8 s budget
+            # by default) and silent on stdout; the registry keeps it from
+            # re-mining what the hook already handled. Same timeout cap as
+            # SessionEnd so a slow disk never delays a session start.
+            {
+                "type": "command",
+                "command": f"{m} learn --catch-up",
+                "timeout": 15,
+                MEMEE_MARK: True,
+            },
         ],
         "UserPromptSubmit": [
             {
@@ -82,18 +161,44 @@ def memee_hook_definitions() -> dict[str, list[dict]]:
                 # asymmetry meant UserPromptSubmit briefs picked whatever
                 # CWD the hook ran in, which is unreliable in nested or
                 # multi-root workflows.
+                # No ``--task``: Claude Code exports no prompt variable
+                # (``$CLAUDE_USER_PROMPT`` never existed and expanded to
+                # ""); ``brief`` reads ``prompt`` from the stdin payload.
                 "command": (
-                    'memee brief --project "$CLAUDE_PROJECT_DIR" '
-                    '--task "$CLAUDE_USER_PROMPT" '
-                    "--budget 200 --format compact"
+                    f'{brief_cmd} --project "$CLAUDE_PROJECT_DIR" '
+                    "--budget 200 --format compact --fast"
                 ),
+                # Runs before every answer: same cap as the SessionStart brief.
+                "timeout": BRIEF_HOOK_TIMEOUT,
                 MEMEE_MARK: True,
             }
         ],
         "Stop": [
             {
                 "type": "command",
-                "command": "memee learn --auto",
+                "command": f"{m} learn --auto",
+                MEMEE_MARK: True,
+            }
+        ],
+        # v2.4.21 (plan 2.1) — session write-back. Claude Code hands a
+        # SessionEnd hook a JSON payload on stdin carrying ``session_id``,
+        # ``transcript_path`` and ``cwd``; ``--transcript-stdin`` reads it
+        # and mines the conversation for corrections the operator made,
+        # explicit ``memee:`` markers, and an unfinished-work handoff.
+        #
+        # Unlike Stop, this one is silent on stdout by contract: the
+        # session is already over, so there is no agent left to read a
+        # receipt. Everything it has to say goes to stderr and
+        # ``~/.memee/learn.log``, and the command exits 0 unconditionally.
+        "SessionEnd": [
+            {
+                "type": "command",
+                "command": f"{m} learn --transcript-stdin",
+                # Mining a transcript is bounded work, but a pathological
+                # session (a huge transcript, a slow disk) must not hang the
+                # harness teardown. Cap it explicitly (plan #7); Claude Code
+                # kills the hook at the timeout and moves on.
+                "timeout": 15,
                 MEMEE_MARK: True,
             }
         ],
@@ -105,6 +210,39 @@ def memee_hook_definitions() -> dict[str, list[dict]]:
 # recognised (and replaced) on re-run rather than duplicated alongside the
 # new marked entry. Keep this in sync with memee_hook_definitions() above.
 _MEMEE_KNOWN_HOOK_SUBCOMMANDS = frozenset({"brief", "learn", "pulse", "doctor"})
+
+
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _split_env_prefix(cmd: str) -> tuple[str, str]:
+    """``("VAR='x' ", "memee learn …")`` for a command with leading shell
+    assignments, ``("", cmd)`` otherwise. The prefix keeps its quoting."""
+    rest = cmd.lstrip()
+    start = rest
+    while _ENV_ASSIGNMENT.match(rest):
+        m = re.match(r"""(?:[^\s'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+\s+""", rest)
+        if m is None:
+            break
+        rest = rest[m.end():]
+    return start[: len(start) - len(rest)], rest
+
+
+def _command_key(cmd: str) -> tuple[str, ...]:
+    """What a Memee hook command does, without env, path or option values."""
+    import shlex
+
+    _, bare = _split_env_prefix(cmd)
+    try:
+        parts = shlex.split(bare)
+    except ValueError:
+        parts = bare.split()
+    if not parts:
+        return ()
+    name = os.path.basename(parts[0]).lower().removesuffix(".exe")
+    if name == HOOK_CLIENT_NAME or parts[1:2] == ["brief"]:
+        return ("brief",)
+    return tuple(parts[1:3])
 
 
 def _is_memee_entry(entry: dict) -> bool:
@@ -132,11 +270,27 @@ def _is_memee_entry(entry: dict) -> bool:
     cmd = entry.get("command")
     if not isinstance(cmd, str):
         return False
-    cmd = cmd.strip()
-    if not cmd.startswith("memee "):
+    # Split the command line and look at the executable's BASENAME, so both a
+    # bare ``memee brief …`` and an absolute ``/path/to/.venv/bin/memee brief …``
+    # (what we now write to survive /bin/sh's PATH) are recognised as ours.
+    import os
+    import shlex
+
+    # A user may prefix the command with settings (``MEMEE_X=… memee learn``).
+    _, cmd = _split_env_prefix(cmd)
+    try:
+        parts = shlex.split(cmd.strip())
+    except ValueError:
+        parts = cmd.strip().split()
+    if parts and os.path.basename(parts[0]).lower() in (
+        HOOK_CLIENT_NAME, HOOK_CLIENT_NAME + ".exe"
+    ):
+        return True
+    if len(parts) < 2:
         return False
-    parts = cmd.split(maxsplit=2)
-    return len(parts) >= 2 and parts[1] in _MEMEE_KNOWN_HOOK_SUBCOMMANDS
+    if os.path.basename(parts[0]).lower() not in ("memee", "memee.exe"):
+        return False
+    return parts[1] in _MEMEE_KNOWN_HOOK_SUBCOMMANDS
 
 
 def merge_hooks(
@@ -187,6 +341,7 @@ def merge_hooks(
         # exact pre-v2.0.1 duplicate-hook bug the live install hit. After
         # stripping everywhere, place ONE fresh marker'd block at the end.
         had_any_memee = False
+        prefixes: dict[tuple[str, ...], str] = {}
         for block in blocks:
             if not isinstance(block, dict):
                 continue
@@ -195,6 +350,11 @@ def merge_hooks(
                 continue
             if any(_is_memee_entry(e) for e in inner):
                 had_any_memee = True
+                for e in inner:
+                    cmd = e.get("command") if _is_memee_entry(e) else None
+                    prefix = _split_env_prefix(cmd)[0] if isinstance(cmd, str) else ""
+                    if prefix:
+                        prefixes[_command_key(cmd)] = prefix
                 # Keep foreign entries the user manually added inside the
                 # same block; drop everything we recognise as ours.
                 block["hooks"] = [
@@ -206,7 +366,13 @@ def merge_hooks(
         # Always append a single fresh marker'd Memee block. If
         # ``had_any_memee`` is True we just stripped the old entries above;
         # if False this is a fresh install. Either way one block goes in.
-        blocks.append({"matcher": "", "hooks": list(mem_entries)})
+        # Settings the user put in front of a command survive the rewrite.
+        fresh = [
+            {**e, "command": prefixes.get(_command_key(e["command"]), "") + e["command"]}
+            if isinstance(e.get("command"), str) else e
+            for e in mem_entries
+        ]
+        blocks.append({"matcher": "", "hooks": fresh})
         # Silence the unused-variable lint without obscuring intent.
         del had_any_memee
 

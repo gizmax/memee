@@ -35,6 +35,7 @@ from memee.storage.models import (
     Project,
     ProjectMemory,
 )
+from tests.perf_budget import assert_within_budget  # noqa: E402
 
 random.seed(2026)
 
@@ -272,6 +273,13 @@ class TestEnterpriseSimulation:
     def test_techcorp_annual_journey(self, enterprise):
         """Full 52-week simulation of TechCorp's organizational learning."""
         session, projects, agents, all_agents, org = enterprise
+
+        # Seed HERE, not at import: the module-level seed only holds if nothing
+        # between import and this test touches the global RNG, so the whole
+        # 52-week simulation — and the prevention ratio asserted at the end —
+        # silently depended on which other test files ran first. Re-seeding at
+        # the top of the run makes it reproducible in any order.
+        random.seed(2026)
 
         all_memories = []
         all_anti_patterns = []
@@ -619,6 +627,6 @@ class TestEnterpriseSimulation:
             "at least one canon memory should emerge over a year"
         )
         assert len(avoidance_log) > len(incident_log)
-        assert elapsed < 60
+        assert_within_budget(elapsed, 60, "TechCorp simulation")
         if quarterly_metrics:
             assert quarterly_metrics[-1]["avg_conf"] > quarterly_metrics[0]["avg_conf"]

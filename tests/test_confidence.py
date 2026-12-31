@@ -54,6 +54,33 @@ def test_invalidation_decreases_confidence(session):
     assert memory.invalidation_count == 1
 
 
+def test_invalidation_does_not_inflate_project_count(session):
+    """An invalidation from a new project is negative evidence and must NOT
+    advance project_count — the cross-project VALIDATION breadth the maturity
+    gate reads. Otherwise a memory validated in one project and rejected in
+    others gets promoted to VALIDATED *because of* the rejections."""
+    memory = Memory(
+        type=MemoryType.PATTERN.value,
+        title="A durable cross-project pattern",
+        content="a body with enough content to matter",
+    )
+    session.add(memory)
+    session.flush()
+
+    for _ in range(15):
+        update_confidence(memory, validated=True, project_id="A", model_name="claude")
+    assert memory.project_count == 1
+
+    update_confidence(memory, validated=False, project_id="B")
+    update_confidence(memory, validated=False, project_id="C")
+
+    assert memory.project_count == 1, "invalidations inflated cross-project breadth"
+    assert evaluate_maturity(memory) not in (
+        MaturityLevel.VALIDATED.value,
+        MaturityLevel.CANON.value,
+    ), "a rejected memory was promoted on negative evidence"
+
+
 def test_cross_project_bonus(session, org):
     """Validations in new projects get a 1.5x bonus."""
     memory = Memory(

@@ -141,3 +141,23 @@ def test_reindex_tags_repairs_stale_install(tmp_path, monkeypatch):
     session = get_session(engine)
     tags = {row.tag for row in session.query(MemoryTag).filter_by(memory_id=m.id).all()}
     assert tags == {"python", "api"}
+
+
+def test_sync_memory_tags_dedupes_normalized_collisions(session):
+    """Two JSON tags that normalize to the same value (case / whitespace /
+    unicode) must collapse to one MemoryTag row, not raise IntegrityError on the
+    (memory_id, tag) PK — which aborted record / dedup-merge / import
+    (loop iter 8, agent X)."""
+    from memee.engine.tag_index import sync_memory_tags
+
+    m = Memory(type=MemoryType.PATTERN.value, title="A memory with colliding tags",
+               content="body long enough to matter",
+               tags=["Python", "python", "api", " api ", "café", "CAFÉ"])
+    session.add(m)
+    session.flush()
+
+    sync_memory_tags(session, m)  # must not raise
+    session.commit()
+
+    rows = {t.tag for t in session.query(MemoryTag).filter_by(memory_id=m.id).all()}
+    assert rows == {"python", "api", "café"}, rows

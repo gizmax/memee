@@ -331,15 +331,25 @@ class CrossEncoderReranker:
         # The cross-encoder score is unbounded (can be negative on bad
         # matches). We don't try to normalise to [0,1] — downstream we sort
         # and ignore magnitudes.
+        import math
+
         for cand, score in zip(head, raw_scores):
-            cand["cross_encoder_score"] = float(score)
+            ce = float(score)
+            cand["cross_encoder_score"] = ce
             # Stamp the rerank into total_score so downstream consumers
-            # (telemetry, post-task feedback) see the post-rerank ranking
-            # as the canonical one. The original heuristic total stays in
-            # ``features`` for debugging.
+            # (telemetry, post-task feedback, and — critically —
+            # citations.rank / review, which RE-SORT by total_score and would
+            # otherwise undo the rerank) see the post-rerank ranking as
+            # canonical. The cross-encoder logit is unbounded, so map it through
+            # a sigmoid: monotonic (order preserved) and back in a [0,1] range so
+            # the "score" shown to agents stays sensible. The original heuristic
+            # total is kept in ``features`` for debugging.
             feats = cand.setdefault("features", {})
             feats["pre_rerank_total"] = cand.get("total_score")
+            cand["total_score"] = round(1.0 / (1.0 + math.exp(-ce)), 6)
 
+        # Sort by the cross-encoder score directly (sigmoid is monotonic, so
+        # total_score would give the same order).
         head.sort(key=lambda c: c["cross_encoder_score"], reverse=True)
         return head + tail
 

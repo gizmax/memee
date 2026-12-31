@@ -41,11 +41,17 @@ def test_fullstack_picks_javascript_pack_first():
     assert result == "react-vite"
 
 
-def test_unknown_stack_returns_none():
-    """Unknown stack → no pack auto-installed, no harm done."""
-    assert _stack_to_seed_pack(["Go", "Gin"]) is None
-    assert _stack_to_seed_pack([]) is None
-    assert _stack_to_seed_pack(["Whatever"]) is None
+def test_unknown_stack_falls_back_to_agent_discipline():
+    """Unknown / empty stack falls back to a real pack (v2.4.19).
+
+    The catch-all used to return None, which left Go/Swift/custom-stack
+    users — and the empty-list case — with an empty DB on day 1. It now
+    returns ``agent-discipline`` (the most stack-agnostic bundled pack) so
+    NO setup path finishes with nothing to search.
+    """
+    assert _stack_to_seed_pack(["Go", "Gin"]) == "agent-discipline"
+    assert _stack_to_seed_pack([]) == "agent-discipline"
+    assert _stack_to_seed_pack(["Whatever"]) == "agent-discipline"
 
 
 def test_case_insensitive():

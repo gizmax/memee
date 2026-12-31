@@ -23,9 +23,48 @@ from sqlalchemy.orm import Session
 from memee import packs_format as pf
 from memee.engine.quality_gate import merge_duplicate, run_quality_gate
 from memee.engine.tag_index import sync_memory_tags
-from memee.storage.models import AntiPattern, Memory, MemoryType, Severity
+from memee.storage.models import (
+    AntiPattern,
+    MaturityLevel,
+    Memory,
+    MemoryType,
+    Severity,
+)
 
 logger = logging.getLogger(__name__)
+
+# A pack row carries its own ``maturity`` / anti-pattern ``severity``. Left
+# unchecked, any installable pack — including a local unsigned one, which
+# installs with only a warning — could mint CANON (always surfaced by the
+# router's Layer 0) and CRITICAL anti-patterns (propagated to every project by
+# predictive.py) without earning them. Canon and critical are gated on trust:
+# a signed pack whose key is in MEMEE_PACK_TRUSTED_KEYS may ship them (a curated
+# org/security pack is exactly that delivery path); an untrusted pack is capped.
+# Unknown enum values from either always fall back to a safe default.
+_KNOWN_MATURITY = {m.value for m in MaturityLevel}
+_KNOWN_SEVERITY = {s.value for s in Severity}
+
+
+def _safe_maturity(raw, *, trusted: bool) -> str:
+    val = str(raw or "").strip().lower()
+    if val not in _KNOWN_MATURITY:
+        return MaturityLevel.VALIDATED.value
+    if val in (MaturityLevel.CANON.value, MaturityLevel.DEPRECATED.value) and not trusted:
+        # Canon must be earned in the installing brain; never import a row
+        # straight to canon (or as deprecated-but-active) from an untrusted pack.
+        return MaturityLevel.VALIDATED.value
+    return val
+
+
+def _safe_severity(raw, *, trusted: bool) -> str:
+    val = str(raw or "").strip().lower() or Severity.MEDIUM.value
+    if val not in _KNOWN_SEVERITY:
+        return Severity.MEDIUM.value
+    if val == Severity.CRITICAL.value and not trusted:
+        # A critical AP propagates to ALL projects; don't let an untrusted pack
+        # trigger that. Downgrade to high — still surfaced, not force-pushed.
+        return Severity.HIGH.value
+    return val
 
 LEDGER_PATH = Path.home() / ".memee" / "packs.json"
 
@@ -126,6 +165,32 @@ def _seed_packs_root() -> Path | None:
     return None
 
 
+def _is_bundled_seed(source) -> bool:
+    """True when ``source`` is a ``.memee`` shipped inside the installed Memee
+    package (the ``seed_packs`` / ``packs/seed`` directory).
+
+    Bundled seed packs are the curated, official content — trusted by
+    provenance even though they are unsigned by design (wheel-shipped, no key).
+    A pack a user downloaded or was handed is NOT this, so it stays subject to
+    the canon/critical clamp. Detection is by path containment, so any caller
+    that installs a bundled path (CLI, installer, the end-to-end test) gets the
+    same trust without threading a flag through every callsite.
+    """
+    try:
+        if not isinstance(source, (str, Path)):
+            return False
+        if isinstance(source, str) and source.startswith(("http://", "https://")):
+            return False
+        root = _seed_packs_root()
+        if root is None:
+            return False
+        p = Path(source).resolve()
+        root = root.resolve()
+        return p == root or root in p.parents
+    except Exception:  # pragma: no cover — trust detection must never crash install
+        return False
+
+
 def list_seed_packs() -> list[str]:
     """Return the names of seed packs available to ``pack install``.
 
@@ -191,7 +256,19 @@ def _select_export_memories(
 
     ``canon_only=True`` restricts further to maturity == "canon".
     """
-    q = session.query(Memory).filter(Memory.confidence_score >= 0.7)
+    from memee.engine.realm_filter import REALM_PROFESSIONAL, sharing_filters
+    from memee.storage.staging import active_memories
+
+    # v2.4.21: a pack is knowledge you hand to somebody else. Staged rows
+    # have not been approved for your own org yet, let alone theirs.
+    # F1: a pack ships off this machine — export only professional,
+    # non-sensitive knowledge. Personal / project realms and above-ceiling
+    # sensitivity never enter an exported bundle.
+    q = active_memories(
+        session.query(Memory).filter(Memory.confidence_score >= 0.7)
+    )
+    for _clause in sharing_filters(session, realms=[REALM_PROFESSIONAL]):
+        q = q.filter(_clause)
     if canon_only:
         q = q.filter(Memory.maturity == "canon")
     else:
@@ -390,12 +467,22 @@ class InstallResult:
     skipped_reasons: list[str] = field(default_factory=list)
 
 
+# Hard ceiling on a fetched pack's on-the-wire size. A remote pack is
+# downloaded before its signature can be checked (you must read bytes to verify
+# them), so this is the guard that stops a malicious --from-url host from OOMing
+# the installer with a huge or endless response. Env-tunable for genuinely large
+# curated packs. The decompressed-size ceiling lives in packs_format (gzip-bomb
+# defence) and is enforced regardless of source.
+_MAX_PACK_DOWNLOAD_BYTES = int(os.environ.get("MEMEE_MAX_PACK_DOWNLOAD_BYTES", 32 * 1024 * 1024))
+
+
 def _resolve_source(source: str | Path, *, allow_url: bool = True) -> bytes:
     """Load a pack's bytes from a local path or HTTPS URL.
 
     URLs use ``urllib.request`` to avoid pulling in ``requests`` as a hard
     dep. HTTPS only — refuses ``http://`` or ``file://`` to keep the install
-    surface tight.
+    surface tight. The download is size-capped (``_MAX_PACK_DOWNLOAD_BYTES``)
+    so an untrusted host cannot OOM the installer before the signature gate.
     """
     if isinstance(source, (str,)) and source.startswith(("http://", "https://")):
         if not allow_url:
@@ -403,8 +490,28 @@ def _resolve_source(source: str | Path, *, allow_url: bool = True) -> bytes:
         if source.startswith("http://"):
             raise ValueError("only https:// URLs are supported for pack install")
         import urllib.request
+        cap = _MAX_PACK_DOWNLOAD_BYTES
         with urllib.request.urlopen(source, timeout=30) as resp:  # noqa: S310
-            return resp.read()
+            declared = resp.headers.get("Content-Length")
+            if declared is not None:
+                try:
+                    if int(declared) > cap:
+                        raise ValueError(
+                            f"remote pack is {int(declared)} bytes, over the "
+                            f"{cap}-byte cap (MEMEE_MAX_PACK_DOWNLOAD_BYTES)"
+                        )
+                except ValueError as exc:
+                    if "over the" in str(exc):
+                        raise
+            # Read one byte past the cap so an under-declared / chunked response
+            # that actually overflows is still caught, not just a truthful header.
+            data = resp.read(cap + 1)
+        if len(data) > cap:
+            raise ValueError(
+                f"remote pack exceeds the {cap}-byte download cap "
+                f"(MEMEE_MAX_PACK_DOWNLOAD_BYTES)"
+            )
+        return data
     p = Path(source)
     if not p.exists():
         raise FileNotFoundError(f"pack file not found: {p}")
@@ -472,6 +579,15 @@ def install_pack(
                 "trust store, or re-run with --unsigned to install "
                 "anyway."
             )
+
+    # Trust decides whether the pack may ship canon / critical (see the
+    # _safe_maturity / _safe_severity helpers): a signed, key-allowlisted pack,
+    # OR a seed pack bundled inside the installed package (curated content,
+    # unsigned by design). A downloaded/handed .memee is neither.
+    trusted = bool(
+        _is_bundled_seed(source)
+        or (bundle.signed and pf.is_trusted_bundle(bundle))
+    )
 
     manifest = pf.parse_manifest(bundle.manifest_bytes)
 
@@ -562,7 +678,7 @@ def install_pack(
         # Insert.
         confidence = float(row.get("confidence", 0.5))
         confidence = max(0.0, min(confidence, manifest.confidence_cap))
-        maturity = row.get("maturity", "validated")
+        maturity = _safe_maturity(row.get("maturity"), trusted=trusted)
         memory = Memory(
             type=mtype,
             title=title,
@@ -574,6 +690,10 @@ def install_pack(
             source_type="import",
             quality_score=gate.quality_score,
             evidence_chain=[pack_evidence],
+            # Provenance: an imported row is attributable to the pack, not
+            # to whoever ran the install. `memee why` and the citation
+            # footer read this to say "came from python-web, not from you".
+            source_agent=f"pack:{manifest.name}"[:255],
         )
         if organization_id is not None:
             memory.organization_id = organization_id
@@ -587,7 +707,7 @@ def install_pack(
 
         # Specialised child rows.
         if mtype == MemoryType.ANTI_PATTERN.value:
-            severity = row.get("severity") or Severity.MEDIUM.value
+            severity = _safe_severity(row.get("severity"), trusted=trusted)
             ap = AntiPattern(
                 memory_id=memory.id,
                 severity=severity,

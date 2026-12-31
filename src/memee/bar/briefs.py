@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 
 BRIEFS_DIRNAME = "briefs"
 BRIEFS_RETAIN = 50
+# Nightly insight digests (``engine.proactive``) live here too but have their
+# own retention; the per-brief archive neither rotates nor "opens" them.
+_DIGEST_PREFIX = "insight-"
 # Exclude dots from slugs so a task like ``../etc/passwd`` can never
 # survive into the filename. dashes and underscores are fine.
 _SAFE_TASK = re.compile(r"[^A-Za-z0-9_-]+")
@@ -131,6 +134,7 @@ def latest_brief() -> Path | None:
         candidates = [
             p for p in target_dir.iterdir()
             if p.is_file() and p.suffix == ".md"
+            and not p.name.startswith(_DIGEST_PREFIX)
         ]
     except OSError:
         return None
@@ -151,6 +155,7 @@ def _rotate(target_dir: Path, retain: int = BRIEFS_RETAIN) -> int:
         files = [
             p for p in target_dir.iterdir()
             if p.is_file() and p.suffix == ".md"
+            and not p.name.startswith(_DIGEST_PREFIX)
         ]
     except OSError:
         return 0

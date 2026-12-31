@@ -108,6 +108,7 @@ def test_text_updates_still_rebuild_fts(session):
     os.environ.get("CI") or os.environ.get("MEMEE_SKIP_PERF"),
     reason="timing test is flaky on CI",
 )
+@pytest.mark.perf
 def test_counter_bumps_are_fast(session):
     """Micro-benchmark: 100 memories, 50 counter bumps each.
 

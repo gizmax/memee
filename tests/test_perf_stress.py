@@ -24,6 +24,8 @@ from sqlalchemy import func
 # resolution sees it.
 os.environ["MEMEE_RERANK"] = "0"
 
+pytestmark = pytest.mark.perf
+
 from memee.engine.confidence import update_confidence  # noqa: E402
 from memee.engine.predictive import scan_project_for_warnings  # noqa: E402
 from memee.engine.propagation import run_propagation_cycle  # noqa: E402
