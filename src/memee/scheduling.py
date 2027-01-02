@@ -39,6 +39,7 @@ test ever touches the real scheduler.
 
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import shutil
@@ -99,6 +100,32 @@ def memee_home() -> Path:
 
 def dream_log_path() -> Path:
     return memee_home() / "dream.log"
+
+
+def dream_result_path() -> Path:
+    return memee_home() / "dream-last.json"
+
+
+def note_dream_result(errors: list[str]) -> None:
+    """Leave the outcome of a finished (or broken) dream for ``memee doctor``."""
+    from datetime import datetime
+
+    try:
+        path = dream_result_path()
+        touch_private(path)
+        path.write_text(json.dumps({
+            "at": datetime.now().isoformat(timespec="minutes"), "errors": errors,
+        }, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def last_dream_result() -> dict[str, Any]:
+    try:
+        data = json.loads(dream_result_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def launch_agents_dir() -> Path:

@@ -26,6 +26,7 @@ evidence and for project links.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -106,6 +107,28 @@ def find_by_name(session: Session, name: str) -> Project | None:
     if not candidates:
         return None
     return max(candidates, key=lambda p: _rank_same_name(session, p))
+
+
+def repo_key(path: str | None) -> str:
+    """The same for every checkout of one repository, ``""`` when it has no
+    remote. Two projects called "web" are told apart by it. It is a hash, so the
+    address itself goes nowhere."""
+    import configparser
+    import hashlib
+
+    if not path:
+        return ""
+    config = configparser.RawConfigParser(strict=False, allow_no_value=True)
+    try:
+        config.read(Path(worktree_main(path)) / ".git" / "config", encoding="utf-8")
+        url = config.get('remote "origin"', "url")
+    except (configparser.Error, OSError, ValueError):
+        return ""
+    found = re.match(r"(?:\w[\w+.-]*://)?(?:[^@/]*@)?([\w.-]+)(?::\d+(?=/))?[:/]+(.+)", url or "")
+    if url is None or not found or url.startswith(("/", ".", "~", "file:")):
+        return ""  # a folder on this disk says nothing to others
+    where = f"{found[1]}/{found[2].strip('/').removesuffix('.git')}".lower()
+    return hashlib.sha256(where.encode()).hexdigest()[:16]
 
 
 def _by_alias(session: Session, alias: str) -> Project | None:

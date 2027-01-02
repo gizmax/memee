@@ -275,6 +275,10 @@ def compute_brief(body: dict) -> str:
         if hook_prompt_is_silent(routed):
             return ""
         task = _cli._clean_hook_prompt(routed)
+    if hook_event == "UserPromptSubmit" and not task.strip():
+        # A background notification, not the user: it got the whole
+        # session-start text again, up to 300 times in one conversation.
+        return ""
     abs_path = _cli._brief_abs_path(project or ".")
     fast = not task.strip()
 

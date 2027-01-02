@@ -217,7 +217,8 @@ class Memory(Base):
     # (MEMEE_EMBED_DIM, default 256 for Qwen3-Embedding-0.6B via MRL) and this
     # column is dimension-agnostic — swapping the model needs no schema
     # migration, only a re-embed (``memee embed --rebuild``).
-    embedding = Column(JSON)
+    # None is SQL NULL, not the JSON text ``null``: "has no vector yet" is asked in SQL.
+    embedding = Column(JSON(none_as_null=True))
 
     # Quality gate
     source_type = Column(String(20), default="unknown")  # "human", "llm", "import"

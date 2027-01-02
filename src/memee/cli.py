@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -693,11 +694,12 @@ def decide(chosen, alternatives, reason, project, staged, replaces):
 @click.option("--consequence", required=True, help="What goes wrong?")
 @click.option("--alternative", "-a", default="", help="What to do instead")
 @click.option("--tags", "-t", default="", help="Comma-separated tags")
+@click.option("--project", "-p", default="", help="Project path")
 @click.option(
     "--stage", "staged", is_flag=True,
     help="Record into the staging pen (see `memee stage --help`).",
 )
-def warn(title, severity, trigger, consequence, alternative, tags, staged):
+def warn(title, severity, trigger, consequence, alternative, tags, project, staged):
     """Record an anti-pattern: what NOT to do."""
     from memee.provenance import stamp
     from memee.storage.database import get_session, init_db
@@ -734,6 +736,8 @@ def warn(title, severity, trigger, consequence, alternative, tags, staged):
         alternative=alternative,
     )
     session.add(ap)
+    if project:
+        _link_memory_to_project(session, memory, project)
     from memee.storage.audit import ACTION_RECORD, log_event
 
     log_event(session, ACTION_RECORD, memory)
@@ -1506,7 +1510,14 @@ def dream(rebuild_contradictions):
     env_rebuild = os.environ.get("MEMEE_REBUILD_CONTRADICTIONS", "").strip().lower()
     rebuild = rebuild_contradictions or env_rebuild in {"1", "true", "yes", "on"}
 
-    stats = run_dream_cycle(session, rebuild_contradictions=rebuild)
+    from memee.scheduling import note_dream_result
+
+    try:
+        stats = run_dream_cycle(session, rebuild_contradictions=rebuild)
+    except Exception as exc:
+        note_dream_result([f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"])
+        raise
+    note_dream_result(stats.get("errors") or [])
     click.echo("Dream Mode complete:")
     if rebuild:
         threshold = os.environ.get("MEMEE_CONTRADICTION_THRESHOLD", "0.55")
@@ -1544,6 +1555,12 @@ def dream(rebuild_contradictions):
         click.echo("  Digest:")
         for d in stats["digest"][:5]:
             click.echo(f"    - {d}")
+
+    if stats.get("errors"):
+        click.echo(f"  {len(stats['errors'])} step(s) failed, the rest ran:", err=True)
+        for e in stats["errors"]:
+            click.echo(f"    - {e}", err=True)
+        raise SystemExit(1)
 
 
 @cli.command()
@@ -1766,6 +1783,11 @@ def brief(project, task, budget, full, fmt, fast):
             if hook_prompt_is_silent(routed):
                 return
         task = _clean_hook_prompt(routed)
+        if (
+            is_hook and not full and not task.strip()
+            and _read_hook_payload().get("hook_event_name") == "UserPromptSubmit"
+        ):
+            return  # machine traffic filed as a prompt, not a session start
     elif is_hook and not full:
         from memee.engine.brief_terms import hook_prompt_is_silent
 
@@ -2227,6 +2249,9 @@ def _gather_prepends(project_path: str | None = None, engine=None) -> list[str]:
     return out[:2]
 
 
+_BRIEF_FOOTER_RE = re.compile(r"\[(?:\d+ memories\b|~\d+ tokens\b).*\]$")
+
+
 def _to_compact(
     raw: str, budget: int, count_tokens, *, pinned_prefix: str = "",
     max_bullets: int = 7, with_footer: bool = True,
@@ -2259,7 +2284,8 @@ def _to_compact(
         if not stripped:
             continue
         # Skip footer lines and section headers — bullets only.
-        if stripped.startswith("[") and stripped.endswith("]"):
+        # A warning can start and end with brackets too: "[HIGH] … [from Sam, team]".
+        if _BRIEF_FOOTER_RE.match(stripped):
             continue
         if stripped.endswith(":") and not stripped.startswith(("⚠", "✓", "[")):
             continue
@@ -5208,10 +5234,14 @@ def _find_memory(session, memory_id: str):
 def _link_memory_to_project(session, memory, project_path: str):
     """Link a memory to a project by path."""
     from memee.storage.models import ProjectMemory
-    from memee.storage.projects import project_at
+    from memee.storage.projects import project_at, resolve_project
 
-    proj = project_at(session, str(Path(project_path).resolve()))
-    if proj:
+    proj = project_at(session, str(Path(project_path).resolve())) or resolve_project(
+        session, project_path)
+    if proj is None:
+        click.echo(f"  {project_path} is no project folder, so this was saved without a "
+                   "project.", err=True)
+    else:
         pm = ProjectMemory(project_id=proj.id, memory_id=memory.id)
         session.add(pm)
         from memee.team import recorded_in

@@ -49,7 +49,9 @@ def test_mcp_client_info_falls_back_to_the_process_tree(monkeypatch):
         request_context=SimpleNamespace(request_id="req-1"),
     )
     server = SimpleNamespace(get_context=lambda: ctx)
-    assert provenance.mcp_client_info(server) == ("claude-desktop", "req-1")
+    name, session = provenance.mcp_client_info(server)
+    assert name == "claude-desktop"
+    assert session and session != "req-1"  # a request is not a conversation
 
 
 def test_self_reported_client_name_still_wins(monkeypatch):

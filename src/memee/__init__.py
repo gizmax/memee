@@ -3,7 +3,7 @@
 import datetime as _datetime
 import sqlite3 as _sqlite3
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"
 
 
 def _register_sqlite_datetime_adapters() -> None:

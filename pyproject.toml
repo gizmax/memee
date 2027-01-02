@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "memee"
-version = "3.0.0"
+version = "3.0.1"
 description = "One memory for every AI you use. It lives on your machine and knows what still holds."
 readme = "README.md"
 requires-python = ">=3.11"

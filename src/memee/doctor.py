@@ -84,6 +84,9 @@ AI_TOOLS = [
         "name": "Claude Code",
         "detect_path": Path.home() / ".claude",
         "config_path": Path.home() / ".claude" / "settings.json",
+        # Claude Code takes hooks from settings.json but user-wide MCP servers
+        # only from ~/.claude.json (where ``claude mcp add -s user`` writes).
+        "mcp_path": Path.home() / ".claude.json",
         "config_key": "mcpServers",
         "mcp_entry": {"memee": {"command": "memee", "args": ["serve"]}},
         # Hooks: Claude Code's harness runs commands on SessionStart /
@@ -659,6 +662,45 @@ def mcp_activity(labels: tuple[str, ...], days: int = 30) -> int | None:
         return None
 
 
+def _read_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    """Replace ``path`` in one step, keeping its permissions and any symlink.
+
+    ``~/.claude.json`` holds sign-in data and is 0600; a plain temp file would
+    come out readable by everybody.
+    """
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    tmp = target.with_name(f"{target.name}.memee-{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, target)
+
+
+def _drop_dead_entry(path: Path, key: str) -> None:
+    """Remove the server entry older versions wrote where nobody reads it."""
+    try:
+        data = _read_json(path)
+        servers = data.get(key)
+        if not isinstance(servers, dict) or "memee" not in servers:
+            return
+        servers.pop("memee")
+        if not servers:
+            data.pop(key)
+        _write_json(path, data)
+    except (OSError, ValueError):
+        pass
+
+
 def detect_ai_tools() -> list[dict]:
     """Scan system for installed AI tools and their MCP config status."""
     from memee.hooks_config import MEMEE_MARK
@@ -673,11 +715,14 @@ def detect_ai_tools() -> list[dict]:
 
         if detected and tool.get("config_path"):
             config_path = tool["config_path"]
-            if config_path.exists():
+            mcp_path = tool.get("mcp_path") or config_path
+            if config_path.exists() or mcp_path.exists():
                 config_exists = True
                 try:
-                    config = json.loads(config_path.read_text())
-                    servers = config.get(tool["config_key"], {})
+                    config = _read_json(config_path)
+                    servers = (
+                        config if mcp_path == config_path else _read_json(mcp_path)
+                    ).get(tool["config_key"]) or {}
                     configured = "memee" in servers
                     # A stale bare ``command: "memee"`` from an older doctor run
                     # is present but UNLAUNCHABLE for a client that doesn't have
@@ -721,7 +766,7 @@ def detect_ai_tools() -> list[dict]:
             "detected": detected,
             "config_exists": config_exists,
             "configured": configured,
-            "config_path": str(tool.get("config_path", "")),
+            "config_path": str(tool.get("mcp_path") or tool.get("config_path", "")),
             "can_auto_fix": detected and not configured,
             "supports_hooks": tool.get("supports_hooks", False),
             "hooks_configured": hooks_configured,
@@ -777,7 +822,7 @@ def configure_tool(tool_id: str) -> bool:
             return bool(result["ok"] and result["wrote"])
         return False
 
-    config_path = tool_def["config_path"]
+    config_path = tool_def.get("mcp_path") or tool_def["config_path"]
     config_key = tool_def["config_key"]
     # Resolve "memee" to an absolute path so a client launched from another
     # directory (Codex/Cursor/…) with a bare PATH still finds it — a `pip
@@ -796,7 +841,7 @@ def configure_tool(tool_id: str) -> bool:
     config = {}
     if config_path.exists():
         try:
-            config = json.loads(config_path.read_text())
+            config = json.loads(config_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             backup_path = config_path.with_suffix(
@@ -823,16 +868,15 @@ def configure_tool(tool_id: str) -> bool:
             ) from e
 
     # Add memee to mcpServers
-    if config_key not in config:
+    if not isinstance(config.get(config_key), dict):
         config[config_key] = {}
     config[config_key].update(mcp_entry)
 
     # Write back atomically: tmp + os.replace. Ctrl-C mid-write can't corrupt
     # the user's existing settings.json.
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = config_path.with_suffix(config_path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(config, indent=2) + "\n")
-    os.replace(tmp_path, config_path)
+    _write_json(config_path, config)
+    if config_path != tool_def["config_path"]:
+        _drop_dead_entry(tool_def["config_path"], config_key)
     return True
 
 
@@ -1343,8 +1387,8 @@ def get_schedule_health() -> dict:
     ``{"error": ...}`` rather than breaking the report.
     """
     try:
-        from memee.scheduling import dream_schedule_status
-        return dream_schedule_status()
+        from memee.scheduling import dream_schedule_status, last_dream_result
+        return {**dream_schedule_status(), "last": last_dream_result()}
     except Exception as e:
         return {"error": str(e), "installed": False, "supported": False}
 
@@ -2150,6 +2194,12 @@ def print_doctor_report(results: dict):
     else:
         print(f"    {C.YELLOW}!{C.RESET} not scheduled — dream never runs on its own")
         print(f"      {C.BOLD}Run:{C.RESET} memee dream-schedule install")
+    last = sched.get("last") or {}
+    if last.get("errors"):
+        print(f"    {C.YELLOW}!{C.RESET} the last run ({last.get('at', '?')}) had "
+              f"{len(last['errors'])} failed step(s):")
+        for err in last["errors"][:5]:
+            print(f"      {C.DIM}{err}{C.RESET}")
 
     # Remote connector. The path that lets the Claude / ChatGPT app on a
     # phone reach this Memee. Doctor used to be silent about it, so a user

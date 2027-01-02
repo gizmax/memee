@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2027-01-02
+
+### Upgrading
+- Claude Code: run `memee doctor --fix` once. Earlier versions registered the server in
+  `~/.claude/settings.json`, which Claude Code does not read for MCP servers, so it had
+  the hooks but none of the tools. It now goes to `~/.claude.json`.
+
+### Fixed
+- Notes and handoffs carry the real conversation id of Claude Code and Codex. They were
+  stamped with the number of the request, so unrelated conversations shared "session 4"
+  and closed each other's handoffs. The next dream drops the old numbers.
+- A background notification in Claude Code no longer repeats the session-start text.
+- The nightly dream holds no write lock while it waits for a model. A step that fails is
+  named, the others still run, the command exits with 1 and `memee doctor` shows it.
+- `decision_record` and `antipattern_record` leave an audit line; warnings start at the
+  same confidence as other notes written by an AI.
+- A warning that ends with a mark in brackets, like `[from Sam, team]` or a conflict,
+  no longer disappears from compact briefings and the hook.
+- "Always X" and "Never X" are two notes: they are not merged, and a briefing shows both.
+- `memee check` no longer stops you with a retired warning.
+- `memee record -p`, `memee decide -p` register the project folder, or say that the note
+  was saved without a project, instead of dropping it silently.
+- Teams: colleagues' notes get their vectors, so they are found by meaning.
+- Teams: `memee team auto --existing` asks before it turns anything on.
+- Teams: sync no longer stands still after the computer's clock was ahead.
+
+### Changed
+- A task briefing leaves out notes far from the task and is empty when nothing fits
+  (`MEMEE_BRIEF_TASK_MIN`, default 0.45, 0 = off; needs the `vectors` extra). Your own
+  lessons that belong to no project take part in it now.
+
+- `get_briefing` puts the notes for the task first and gives them room even when an
+  agent asks for a very short briefing.
+- Agents are told not to record a log of the change they just made.
+
+### Added
+- `memee warn --project`.
+- Teams: what a colleague says otherwise, and who, stands next to the note, on both sides.
+- Teams: `memee team edit`, `move`, `separate`, `leave --offline`, `share --work`,
+  `invite --again` / `--new` / `--address`.
+- Teams: a decision you replaced stops holding for colleagues once the new one is shared;
+  retiring your note retires it for you too (`--keep-mine` does not).
+- Teams: projects match by repository, then by name, also when added after the notes came.
+- Teams: `join` offers to connect your AI apps. A lost `memee.db`, or a server put back
+  from a backup, is completed at the next sync.
+
 ## [3.0.0] - 2026-12-31
 
 **One memory for every AI you use, and it knows what still holds.** Local models

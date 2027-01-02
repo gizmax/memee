@@ -332,6 +332,12 @@ def _normalize_title(title: str) -> str:
     return " ".join(sorted(set(words)))  # Sorted set = order-independent
 
 
+def _forbids(title: str) -> bool:
+    """Whether a title forbids something. ``_normalize_title`` drops "always"
+    and "never", so the titles of two opposite rules can normalise alike."""
+    return bool(_NEGATION_RE.search(title or ""))
+
+
 def _raw_title_key(title: str) -> str:
     """Punctuation-stripped, whitespace-collapsed, lowercased full title.
 
@@ -564,6 +570,8 @@ def _find_duplicate(
     best_match = None
     best_score = 0.0
     for memory in rows:
+        if _forbids(memory.title) != _forbids(title):
+            continue
         mem_fp = _fingerprint(memory.type, memory.title or "", memory.tags)
         if mem_fp == fingerprint:
             return memory, 1.0
@@ -649,6 +657,8 @@ def _find_duplicate_brute(
     best_match = None
     best_score = 0.0
     for memory in recent:
+        if _forbids(memory.title) != _forbids(title):
+            continue
         mem_fp = _fingerprint(memory.type, memory.title or "", memory.tags)
         if mem_fp == fingerprint and norm_title:
             return memory, 1.0
@@ -754,6 +764,8 @@ def _find_semantic_duplicate(
     best_match: Memory | None = None
     best_score = 0.0
     for memory in rows:
+        if _forbids(memory.title) != _forbids(title):
+            continue
         try:
             sim = cosine_similarity(candidate_vec, memory.embedding or [])
         except Exception:

@@ -177,9 +177,9 @@ def _note_line(m) -> str:
     when = m.created_at.date().isoformat() if m.created_at else "?"
     from memee.engine.currency import warning
 
-    from memee.team import label
+    from memee.team import label, opposite
 
-    note = "; ".join(x for x in (label(m), warning(m)) if x).replace(MARK_CLOSE, "")
+    note = "; ".join(x for x in (label(m), opposite(m), warning(m)) if x).replace(MARK_CLOSE, "")
     return f"- [mem:{m.id[:8]}] ({m.type}, {when}) {m.title}: {body}" + (f" [{note}]" if note else "")
 
 

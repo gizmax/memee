@@ -18,6 +18,8 @@ os.environ["MEMEE_DB_PATH"] = str(Path(tempfile.mkdtemp()) / "test_memee.db")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+for _k in ("MEMEE_SESSION", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+    os.environ.pop(_k, None)  # the suite is often run from inside an agent
 os.environ.setdefault("MEMEE_EMBED_WARMUP", "0")  # no background model loads in tests
 
 # The real HOME, captured before any fixture redirects it. Used both to

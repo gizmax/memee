@@ -313,6 +313,19 @@ def _prompt_vector(task: str):
     return [x / norm for x in vec]
 
 
+def _one_projects(memory) -> bool:
+    from memee.engine.scope import SCOPE_PROJECT, scope_label
+
+    return scope_label(memory) == SCOPE_PROJECT
+
+
+def _title_hits(task: str, memory) -> int:
+    from memee.engine.brief_terms import prompt_terms
+
+    title = set(re.findall(r"\w+", (memory.title or "").lower()))
+    return len({t.lower() for t in prompt_terms(task)} & title)
+
+
 def _memory_similarity(qvec, memory) -> float | None:
     """Cosine of the prompt vector with the memory's stored embedding.
 
@@ -945,9 +958,10 @@ def _bullet(glyph: str, memory, title: str | None = None, *, current: bool = Tru
     # Write-time contradiction flag (plan 4.2): tell the agent this row
     # clashes with existing canon so it doesn't apply it blind. The
     # counterparty edge is on the graph; the bullet only needs to warn.
+    from memee.team import label, opposite
+
     if getattr(memory, "has_conflict", False):
-        text = f"{text} [⚠ conflicts with existing canon]"
-    from memee.team import label
+        text = f"{text} [{opposite(memory) or '⚠ conflicts with existing canon'}]"
 
     if who := label(memory):
         text = f"{text} [{who}]"
@@ -982,12 +996,12 @@ class _TitleDeduper:
 
     def __init__(self, threshold: float = DEDUP_TITLE_THRESHOLD):
         self.threshold = threshold
-        self._kept: list[str] = []
+        self._kept: list[tuple[str, bool]] = []
         self._kept_raw: set[str] = set()
 
     def accept(self, memory) -> bool:
         """True (and remembers the title) iff ``memory`` is not a near-dup."""
-        from memee.engine.quality_gate import _normalize_title, _raw_title_key
+        from memee.engine.quality_gate import _forbids, _normalize_title, _raw_title_key
 
         title = getattr(memory, "title", "") or ""
         norm = _normalize_title(title)
@@ -1003,10 +1017,12 @@ class _TitleDeduper:
                 return False
             self._kept_raw.add(raw)
             return True
-        for seen in self._kept:
-            if SequenceMatcher(None, norm, seen).ratio() > self.threshold:
+        forbids = _forbids(title)
+        for seen, seen_forbids in self._kept:
+            if forbids == seen_forbids and \
+                    SequenceMatcher(None, norm, seen).ratio() > self.threshold:
                 return False
-        self._kept.append(norm)
+        self._kept.append((norm, forbids))
         return True
 
 
@@ -1503,6 +1519,27 @@ def smart_briefing(
         except Exception:
             pass
 
+    from memee.engine import brief_pick
+    from memee.engine.search import _db_has_any_embeddings
+
+    selecting = "off"
+    if (task or "").strip() and (select or not per_prompt):
+        selecting = brief_pick.mode(select)
+    # A task the memory holds nothing about gets an empty briefing: the search
+    # always finds the nearest notes, however far they are.
+    task_floor = brief_pick.min_similarity() if (
+        selecting != "off" and use_vectors and _db_has_any_embeddings(session)) else 0.0
+    task_vec = _prompt_vector(task) if task_floor > 0 else None
+
+    def fits_task(m) -> bool:
+        if task_vec is None:
+            return True
+        near = _memory_similarity(task_vec, m)
+        # Names and error codes carry little meaning: two words of the task in
+        # the title do as well, one for a note without a vector.
+        return (near or 0) >= task_floor or \
+            _title_hits(task, m) >= (1 if near is None else 2)
+
     # ── Layer 0.8: Conscience — planned here, rendered below ──
     #
     # Every other layer answers "what does the org know?". This one
@@ -1530,6 +1567,7 @@ def smart_briefing(
                 conscience_plan = [
                     e for e in conscience_plan if _semantic_ok(e["memory"])
                 ]
+            conscience_plan = [e for e in conscience_plan if fits_task(e["memory"])]
             for entry in conscience_plan:
                 conscience_claimed |= entry["claim"]
         except Exception:
@@ -1671,7 +1709,7 @@ def smart_briefing(
     # 55-query harness, p=0.035). When no embedded memories exist, skip the
     # expansion and search the raw task instead. Vector-aware DBs keep the
     # expansion, where the semantic retriever covers the recall gap.
-    from memee.engine.search import _db_has_any_embeddings, search_memories
+    from memee.engine.search import search_memories
 
     has_vectors = use_vectors and _db_has_any_embeddings(session)
     # On vector-aware DBs we may still call expansion, but only after the
@@ -1694,11 +1732,6 @@ def smart_briefing(
         )
     )
 
-    from memee.engine import brief_pick
-
-    selecting = "off"
-    if (task or "").strip() and (select or not per_prompt):
-        selecting = brief_pick.mode(select)
     if selecting != "off" and project is not None:
         search_query = brief_pick.without_name(search_query, project.name)
 
@@ -1856,8 +1889,13 @@ def smart_briefing(
                 # ones a colleague chose to share (memee.team).
                 elif m.scope == "team" and scope_label(m) == SCOPE_CROSS:
                     pass
+                # With the floor below also your own that belong to no project.
+                elif task_vec is not None and not m.projects and not _one_projects(m):
+                    pass
                 elif current_project_id not in {pm.project_id for pm in m.projects}:
                     continue
+            if not fits_task(m):
+                continue
             filtered.append(r)
 
         if selecting != "off":

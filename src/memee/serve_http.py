@@ -552,6 +552,10 @@ def serve_http(
     """Validate config, build the app, and run it under uvicorn (blocking)."""
     import uvicorn
 
+    from memee.provenance import forget_inherited_session
+
+    forget_inherited_session()
+
     # Best-effort connector.log hygiene: cap it before this process's own
     # stderr starts growing it further. Truncation-based, so it's safe to
     # run at the top of every start — see connector.rotate_log_if_needed's

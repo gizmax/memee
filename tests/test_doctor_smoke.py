@@ -129,7 +129,7 @@ def test_configure_tool_leaves_invalid_json_in_place(tmp_path, monkeypatch):
     cfg.write_text(original, encoding="utf-8")
 
     tool_def = next(t for t in doctor.AI_TOOLS if t["id"] == "claude_code")
-    monkeypatch.setitem(tool_def, "config_path", cfg)
+    monkeypatch.setitem(tool_def, "mcp_path", cfg)
 
     with pytest.raises(RuntimeError):
         doctor.configure_tool("claude_code")
