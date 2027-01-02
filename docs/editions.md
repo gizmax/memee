@@ -18,19 +18,19 @@ nothing to leak.
 
 ## Joining
 
-An admin sends you two lines:
+An admin sends you one line:
 
 ```bash
-pipx install memee
-memee team join https://team.example.com CODE
+pipx install memee && memee team join https://team.example.com CODE
 ```
 
-Joining shares nothing. `memee team share ID` shows a note's text, asks, and sends it.
+Joining shares nothing. It offers to connect the AI apps on this computer. `memee team share ID` shows a note's text, asks, and sends it.
 `memee team auto PROJECT` shares that project's new decisions, warnings and lessons by
 themselves, until you turn it off with `--off`.
 
 Colleagues' notes are marked "from Jana, team" wherever your AI sees them. You cannot
-change them; you can confirm them, or hide one here with `memee forget ID`.
+change them; you can confirm them, or hide one here with `memee forget ID`. Where one says
+the opposite of yours, both stay and each shows who says otherwise.
 
 `memee team leave` removes them from your computer. Your own notes stay.
 

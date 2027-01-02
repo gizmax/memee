@@ -537,6 +537,7 @@ def decompose_memory(
     *,
     use_llm: bool = False,
     dry_run: bool = False,
+    plan=None,
 ) -> DecomposeResult:
     """Split ONE consolidated blob into atomic children.
 
@@ -561,7 +562,7 @@ def decompose_memory(
         res.skipped, res.reason = True, "already has part_of children"
         return res
 
-    planned, themes, n_conv, used_llm = _plan(memory, use_llm=use_llm)
+    planned, themes, n_conv, used_llm = plan or _plan(memory, use_llm=use_llm)
     res.planned, res.theme_tags, res.used_llm = planned, themes, used_llm
     if not planned:
         res.skipped, res.reason = True, "no atomic statements found"
@@ -706,6 +707,7 @@ def decompose_all(
     use_llm: bool = False,
     dry_run: bool = False,
     limit: int | None = None,
+    commit: bool = False,
 ) -> DecomposeSummary:
     """Decompose every consolidated blob in the active brain.
 
@@ -713,7 +715,8 @@ def decompose_all(
     and the run continues with the next one. Nothing is committed here — the
     caller (CLI, dream cycle) owns the outer transaction, so ``memee
     decompose`` commits once and ``dream`` keeps its single-transaction
-    guarantee.
+    guarantee. With ``commit=True`` each blob is committed on its own, and the
+    model is asked before the write starts.
     """
     summary = DecomposeSummary(dry_run=dry_run)
     blobs = find_consolidated(session, limit=limit)
@@ -723,8 +726,13 @@ def decompose_all(
             res = decompose_memory(session, blob, use_llm=use_llm, dry_run=True)
         else:
             try:
+                plan = None
+                if use_llm and INDEX_TAG not in (blob.tags or []):
+                    plan = _plan(blob, use_llm=True)
                 with session.begin_nested():
-                    res = decompose_memory(session, blob, use_llm=use_llm)
+                    res = decompose_memory(session, blob, use_llm=use_llm, plan=plan)
+                if commit:
+                    session.commit()
             except Exception as exc:  # noqa: BLE001 — per-blob isolation
                 logger.warning("decompose: '%s' failed: %s", blob.title, exc)
                 res = DecomposeResult(parent_id=blob.id, parent_title=blob.title,

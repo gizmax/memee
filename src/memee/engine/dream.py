@@ -18,6 +18,7 @@ import logging
 import os
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy import func, text
@@ -337,7 +338,20 @@ def run_dream_cycle(
         "promotions_applied": 0,
         "meta_patterns": [],
         "digest": [],
+        "errors": [],
     }
+
+    @contextmanager
+    def phase(name: str):
+        """One pass after the commit: it may fail, the others still run, and
+        the failure is reported instead of looking like "nothing to do"."""
+        try:
+            yield
+        except Exception as exc:
+            session.rollback()
+            logger.warning("dream: %s failed", name, exc_info=True)
+            detail = str(exc).strip().split("\n")[0][:200]
+            stats["errors"].append(f"{name}: {type(exc).__name__}: {detail}")
 
     if rebuild_contradictions:
         # v2.4.8: wipe stale contradicts edges so the new semantic gate
@@ -359,6 +373,8 @@ def run_dream_cycle(
     # cross-encoder is loaded at most one time, with per-pair caching.
     if scorer is None:
         scorer = _ContradictionScorer()
+
+    stats["request_numbers_dropped"] = _drop_request_numbers(session)
 
     # Phase 0: Auto-propagate patterns to matching projects
     from memee.engine.propagation import run_propagation_cycle
@@ -408,19 +424,6 @@ def run_dream_cycle(
     stats["semantic_duplicates_merged"] = semdup_stats["merged"]
     stats["digest"].extend(semdup_stats["digest"])
 
-    # Phase 1d2 (LLM dedup judge): the fixed-threshold pass above only merges
-    # pairs at or above ``SEMANTIC_DEDUP_THRESHOLD_DEFAULT`` (0.92) — real
-    # duplicates below that (a genuine cross-language paraphrase) are left
-    # alone on purpose, because lowering the fixed threshold also pulls in
-    # unrelated pairs (see engine.dedup_judge's module docstring for the
-    # measured example). Off by default (``MEMEE_DREAM_LLM=1``, same switch
-    # the decompose LLM pass uses) — dream must never depend on a model
-    # being up, and this asks an external process on every enabled run.
-    llmdup_stats = _llm_dedup_pass(session)
-    stats["llm_duplicates_merged"] = llmdup_stats["merged"]
-    stats["llm_duplicates_judged"] = llmdup_stats["judged"]
-    stats["digest"].extend(llmdup_stats["digest"])
-
     # Phase 2: Find contradictions
     contradictions = _find_contradictions(session)
     stats["contradictions_found"] = len(contradictions)
@@ -469,16 +472,6 @@ def run_dream_cycle(
     stats["memories_split"] = split_stats["split"]
     stats["digest"].extend(split_stats["digest"])
 
-    # Phase 5c' (decompose): a "consolidated" import blob is a word-bag that
-    # matches every query; break it into atomic children (one decision / fact
-    # / lesson per bullet) and leave the parent as an index. Heuristic only in
-    # the nightly run unless MEMEE_DREAM_LLM=1 — dream must never block on a
-    # model being up. Brain-scoped, SAVEPOINT per blob, no commit of its own.
-    decomp_stats = _decompose_consolidated(session)
-    stats["memories_decomposed"] = decomp_stats["decomposed"]
-    stats["decomposed_children"] = decomp_stats["children"]
-    stats["digest"].extend(decomp_stats["digest"])
-
     # Phase 5d (quality refinement): recompute the heuristic quality for every
     # active memory (honest scores for search + app) and keep the review flag in
     # sync — so a fresh import and the drift of normal work both stay honest.
@@ -511,6 +504,33 @@ def run_dream_cycle(
     session.commit()
     stats["aging"] = aging_stats
 
+    # Everything below may wait for a model, so it runs after the commit: inside
+    # the cycle's transaction a slow model kept every other writer out.
+    # Phase 6b (LLM dedup judge): the fixed-threshold pass above only merges
+    # pairs at or above ``SEMANTIC_DEDUP_THRESHOLD_DEFAULT`` (0.92) — real
+    # duplicates below that (a genuine cross-language paraphrase) are left
+    # alone on purpose, because lowering the fixed threshold also pulls in
+    # unrelated pairs (see engine.dedup_judge's module docstring for the
+    # measured example). Off by default (``MEMEE_DREAM_LLM=1``, same switch
+    # the decompose LLM pass uses) — dream must never depend on a model
+    # being up, and this asks an external process on every enabled run.
+    with phase("duplicates"):
+        llmdup_stats = _llm_dedup_pass(session)
+        stats["llm_duplicates_merged"] = llmdup_stats["merged"]
+        stats["llm_duplicates_judged"] = llmdup_stats["judged"]
+        stats["digest"].extend(llmdup_stats["digest"])
+
+    # Phase 6c (decompose): a "consolidated" import blob is a word-bag that
+    # matches every query; break it into atomic children (one decision / fact
+    # / lesson per bullet) and leave the parent as an index. Heuristic only in
+    # the nightly run unless MEMEE_DREAM_LLM=1 — dream must never block on a
+    # model being up. Brain-scoped, one commit per blob.
+    with phase("import blobs"):
+        decomp_stats = _decompose_consolidated(session)
+        stats["memories_decomposed"] = decomp_stats["decomposed"]
+        stats["decomposed_children"] = decomp_stats["children"]
+        stats["digest"].extend(decomp_stats["digest"])
+
     # Phase 7: drain the session-LLM queue (``memee learn --drain``). The
     # SessionEnd hook only enqueues; without a scheduled drain nothing would
     # ever be extracted. Opt-in by configuration: it runs only when an
@@ -523,7 +543,7 @@ def run_dream_cycle(
     # ``attempts``.
     stats["session_lessons_staged"] = 0
     stats["session_llm_endpoint_down"] = False
-    try:
+    with phase("learn from sessions"):
         from memee.config import settings as _settings
 
         if _settings.session_llm_base_url:
@@ -539,14 +559,12 @@ def run_dream_cycle(
             stats["session_llm_endpoint_down"] = bool(
                 drain_report.get("endpoint_down")
             )
-    except Exception:
-        session.rollback()
 
     # Phase 7c: scope labels for memories recorded before intake labelled
     # them (``engine/scope_label``): project detail vs general knowledge, a
     # capped batch per night on whichever endpoint is alive.
     stats["scope_labelled"] = 0
-    try:
+    with phase("scope labels"):
         from memee.config import settings as _settings
         from memee.engine import scope_label as _scope_label
 
@@ -554,15 +572,13 @@ def run_dream_cycle(
             stats["scope_labelled"] = int(
                 _scope_label.label_if_alive(session).get("labelled", 0)
             )
-    except Exception:
-        session.rollback()
 
     # Phase 7d: consolidation (``engine/consolidate``): a cluster of variants
     # of one rule becomes one rule; the variants leave the briefing and stay
     # searchable. A few clusters per night on whichever endpoint is alive.
     stats["rules_consolidated"] = 0
     stats["variants_folded"] = 0
-    try:
+    with phase("consolidation"):
         from memee.config import settings as _settings
         from memee.engine import consolidate as _consolidate
 
@@ -572,8 +588,6 @@ def run_dream_cycle(
             stats["variants_folded"] = int(_res.get("folded", 0))
             for _t in _res.get("titles", []):
                 stats["digest"].append(f"CONSOLIDATED: variants folded into '{_t}'")
-    except Exception:
-        session.rollback()
 
     # Phase 7e: decisions a newer one seems to have replaced. Only asked about
     # (the interview's question), never retired on a model's word.
@@ -582,28 +596,24 @@ def run_dream_cycle(
     stats["decisions_questioned"] = 0
     stats["glosses_written"] = 0
     stats["notes_outdated"] = 0
-    try:
-        from memee.config import settings as _settings
+    from memee.config import settings as _settings
 
-        if _settings.session_llm_base_url:
-            from memee.engine import currency as _currency
-            from memee.engine import gloss as _gloss
-            from memee.engine import supersede as _supersede
+    if _settings.session_llm_base_url:
+        from memee.engine import currency, gloss, supersede
 
-            stats["decisions_questioned"] = _supersede.dream_pass(session)
-            stats["glosses_written"] = _gloss.dream_pass(session)
-            stats["notes_outdated"] = _currency.dream_pass(session)
-    except Exception:
-        session.rollback()
+        with phase("replaced decisions"):
+            stats["decisions_questioned"] = supersede.dream_pass(session)
+        with phase("glosses"):
+            stats["glosses_written"] = gloss.dream_pass(session)
+        with phase("outdated notes"):
+            stats["notes_outdated"] = currency.dream_pass(session)
 
     # Phase 7h: last month's report, once (``memee proof``).
-    try:
+    with phase("monthly report"):
         from memee.engine import proof as _proof
 
         if written := _proof.monthly(session):
             stats["digest"].append(f"monthly report: {written}")
-    except Exception:
-        session.rollback()
 
     # Phase 8: staging auto-promotion (``memee stage auto``). The drain above
     # (and the regex miner) only ever write to the staging pen; with nobody
@@ -618,7 +628,7 @@ def run_dream_cycle(
     stats["staged_dropped"] = 0
     stats["staged_embedded"] = 0
     stats["staged_needs_human"] = 0
-    try:
+    with phase("staging"):
         from memee.engine import stage_auto
 
         if stage_auto.auto_enabled():
@@ -640,8 +650,6 @@ def run_dream_cycle(
                     f"staging: {auto_report['promoted']} promoted, "
                     f"{auto_report['merged']} merged into existing"
                 )
-    except Exception:
-        session.rollback()
 
     # Phase 9: context hygiene. Handoffs grow back every day (132 open after a
     # manual prune); thread consolidation + age-out used to be a manual
@@ -650,7 +658,7 @@ def run_dream_cycle(
     # ``MEMEE_CONTEXT_MAX_AGE_DAYS`` sets the age-out horizon.
     stats["contexts_superseded"] = 0
     stats["contexts_aged_out"] = 0
-    try:
+    with phase("handoffs"):
         if os.environ.get("MEMEE_DREAM_CONTEXT_PRUNE", "1").strip().lower() not in (
             "0", "false", "no", "off",
         ):
@@ -669,8 +677,6 @@ def run_dream_cycle(
                     f"contexts: {prune['superseded']} superseded, "
                     f"{prune['aged_out']} aged out"
                 )
-    except Exception:
-        session.rollback()
 
     # Phase 10: the proactive features that used to run only on request.
     # ``insight_events`` / ``interview_questions`` stayed empty for the life of
@@ -688,7 +694,7 @@ def run_dream_cycle(
     stats["interview_question"] = None
     stats["profile_synth"] = "skipped"
     stats["profile_proposals_staged"] = 0
-    try:
+    with phase("insight"):
         from memee.engine import proactive
 
         question = proactive.run_interview_pass(session)
@@ -702,10 +708,8 @@ def run_dream_cycle(
             stats["digest"].append(
                 f"insight: {stats['insight_items']} item(s) in today's digest"
             )
-    except Exception:
-        session.rollback()
 
-    try:
+    with phase("profile"):
         from memee.engine import profile_synth
 
         synth = profile_synth.run_profile_synthesis(session)
@@ -715,9 +719,41 @@ def run_dream_cycle(
             stats["digest"].append(
                 f"profile: {synth['staged']} proposal(s) staged for review"
             )
-    except Exception:
-        session.rollback()
     return stats
+
+
+def _drop_request_numbers(session: Session) -> int:
+    """Forget "conversation ids" that were only request counters.
+
+    Until 3.0.1 an MCP write was stamped with the number of the request (1, 2,
+    3 in every connection), so unrelated conversations looked like one: their
+    handoffs closed each other and their notes counted as one session.
+    """
+    from memee.storage.models import AgentSession, ContextBlob
+
+    def bad(value) -> bool:
+        return bool(value) and len(value) <= 6 and value.isdigit()
+
+    short = func.length(Memory.source_session) <= 6
+    ids = {v for (v,) in session.query(Memory.source_session).filter(short).distinct()
+           if bad(v)}
+    dropped = 0
+    if ids:
+        dropped = (
+            session.query(Memory).filter(Memory.source_session.in_(ids))
+            .update({Memory.source_session: None, Memory.updated_at: Memory.updated_at},
+                    synchronize_session=False)
+        )
+    gone = [v for (v,) in session.query(AgentSession.id)
+            .filter(func.length(AgentSession.id) <= 6) if bad(v)]
+    if gone:
+        session.query(ContextBlob).filter(ContextBlob.session_id.in_(gone)).update(
+            {ContextBlob.session_id: None, ContextBlob.updated_at: ContextBlob.updated_at},
+            synchronize_session=False)
+        session.query(AgentSession).filter(AgentSession.id.in_(gone)).delete(
+            synchronize_session=False)
+    session.flush()
+    return dropped
 
 
 def _auto_connect(
@@ -1280,6 +1316,7 @@ def _semantic_dedup_pass(session: Session) -> dict:
         LARGE_CLUSTER_MERGE_LIMIT,
         merge_duplicate,
     )
+    from memee.engine.quality_gate import _forbids
     from memee.storage.projects import merge_crosses_projects
 
     for idx in range(len(iu)):
@@ -1302,7 +1339,7 @@ def _semantic_dedup_pass(session: Session) -> dict:
         # passes flagged for human review.
         if (a.id, b.id) in existing_edges or (b.id, a.id) in existing_edges:
             continue
-        if merge_crosses_projects(a, b):
+        if merge_crosses_projects(a, b) or _forbids(a.title) != _forbids(b.title):
             continue
 
         # Tag overlap gate. Two pieces of canon about the same topic
@@ -1391,10 +1428,9 @@ def _llm_dedup_pass(session: Session) -> dict:
     default (``MEMEE_DREAM_LLM=1`` required, see ``dedup_judge.
     dream_llm_dedup_enabled``), and the judge itself already degrades safely
     (a single reachability probe skips the whole pass rather than timing out
-    per pair) so this wrapper only needs to catch anything unexpected and
-    turn the result into dream's stats/digest shape without ever failing the
-    cycle. ``commit=False`` keeps the pass inside dream's outer
-    ``BEGIN EXCLUSIVE`` transaction, same as every other phase here.
+    per pair), so this wrapper only turns the result into dream's
+    stats/digest shape. Every verdict is committed before the next question, so no write
+    lock is held while the model thinks.
     """
     stats = {"merged": 0, "judged": 0, "digest": []}
 
@@ -1403,13 +1439,9 @@ def _llm_dedup_pass(session: Session) -> dict:
     if not dream_llm_dedup_enabled():
         return stats
 
-    try:
-        from memee.engine.dedup_judge import run_memory_dedup_judge
+    from memee.engine.dedup_judge import run_memory_dedup_judge
 
-        result = run_memory_dedup_judge(session, apply=True, commit=False)
-    except Exception as e:  # pragma: no cover — dream must never die on this
-        logger.warning("dream: llm dedup judge pass failed: %s", e)
-        return stats
+    result = run_memory_dedup_judge(session, apply=True)
 
     stats["merged"] = result["merged"]
     stats["judged"] = result["judged"]
@@ -1966,9 +1998,7 @@ def _decompose_consolidated(session: Session) -> dict:
     """
     from memee.engine.decompose import decompose_all, dream_llm_enabled
 
-    summary = decompose_all(session, use_llm=dream_llm_enabled())
-    if summary.minted:
-        session.flush()
+    summary = decompose_all(session, use_llm=dream_llm_enabled(), commit=True)
     return {
         "decomposed": summary.decomposed,
         "children": summary.minted,

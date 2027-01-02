@@ -414,6 +414,17 @@ _PERSONAL_RE_ASCII = re.compile(
 _PROJECT_RE_ASCII = re.compile(_fold_diacritics(_PROJECT_RE.pattern), re.IGNORECASE)
 
 
+_TIME_OFF_RE = re.compile(
+    r"\b(?:holidays?|vacation|anniversary|urlaub\w*|vacances|vacacion\w*|vacanz\w*|ferien"
+    r"|dovolen\w*|prazdnin\w*)\b", re.IGNORECASE)
+
+
+def without_time_off(text: str) -> str:
+    """The text without words for time off. A company has rules about holidays
+    too, so in a note someone chose to share they are no sign of private life."""
+    return _TIME_OFF_RE.sub(" ", _fold_diacritics(text))
+
+
 def classify_realm(text: str) -> str:
     """Infer a memory's realm from its text. Conservative: default professional.
 

@@ -471,11 +471,12 @@ def _memory_to_dict(memory) -> dict:
     replaced = ctx.get("superseded_by")
     from memee.engine.currency import outdated
 
-    from memee.team import label
+    from memee.team import label, opposite
 
-    changed, who = outdated(memory), label(memory)
+    changed, who, against = outdated(memory), label(memory), opposite(memory)
     return {
         **({"team": who} if who else {}),
+        **({"conflict": against} if against else {}),
         **({"superseded_by": replaced} if replaced else {}),
         # A newer note says part of this no longer holds: what, and what does.
         **({"outdated": changed} if changed else {}),
@@ -514,7 +515,8 @@ async def memory_record(
     Stores one durable lesson — a pattern that worked, a constraint
     discovered, a fix whose reason is not obvious from the code — in the
     organizational knowledge base, where every project and every model
-    can retrieve it later. Returns the stored memory, or a merge/reject
+    can retrieve it later. Not a log of what was changed, built, tested or
+    released. Returns the stored memory, or a merge/reject
     verdict from the quality gate when it duplicates or under-specifies.
 
     ``type``: pattern, decision, anti_pattern, lesson, observation.
@@ -949,7 +951,9 @@ async def decision_record(
     rationale: str = "",
     tags: str = "",
 ) -> str:
-    """Call when a technical choice was made between real alternatives.
+    """Call when a choice was made that later work has to respect.
+
+    Not for what this change did: the repository already keeps that.
 
     Records why X was chosen over Y and returns the stored decision, so
     the next agent facing the same fork in another project sees the
@@ -1055,6 +1059,8 @@ async def decision_record(
         session.add(decision)
 
         _link_project(session, memory, project_path)
+        from memee.storage.audit import ACTION_RECORD, log_event
+        log_event(session, ACTION_RECORD, memory, client=_mcp_provenance()[2])
 
         extra = {}
         if replaces:
@@ -1144,8 +1150,11 @@ async def antipattern_record(
         memory = Memory(
             type=MemoryType.ANTI_PATTERN.value,
             title=title,
-            content=f"Trigger: {trigger}\nConsequence: {consequence}\nAlternative: {alternative}",
+            content=content,
             tags=tag_list,
+            confidence_score=gate.initial_confidence,
+            source_type=gate.source_type,
+            quality_score=gate.quality_score,
         )
         if gate.embedding:
             memory.embedding = gate.embedding
@@ -1171,6 +1180,8 @@ async def antipattern_record(
         )
         session.add(ap)
         _link_project(session, memory, project_path)
+        from memee.storage.audit import ACTION_RECORD, log_event
+        log_event(session, ACTION_RECORD, memory, client=_mcp_provenance()[2])
         session.commit()
 
         return json.dumps({
@@ -1254,7 +1265,7 @@ def _mcp_provenance() -> tuple[str, str, str]:
 
     client_name, client_session = mcp_client_info(mcp)
     agent = current_agent("") or client_name or "mcp"
-    return agent, (current_session() or client_session), client_name
+    return agent, (client_session or current_session()), client_name
 
 
 @mcp.tool()
@@ -1709,6 +1720,26 @@ async def stage_decide(
 # ── Briefing (PUSH knowledge to agents) ──
 
 
+#: The smallest briefing for a task. Agents ask for 180 to 450 tokens, which
+#: open handoffs and standing warnings fill before the task's own notes.
+MIN_TASK_BUDGET = 600
+
+
+def _notes_first(briefing: str) -> str:
+    """The notes picked for the task, then warnings, then everything else.
+
+    Agents cut long tool output from the end; what was asked for must survive.
+    """
+    def rank(block: str) -> int:
+        if block.startswith('For "'):
+            return 0
+        if block.startswith("Warnings") or "Critical" in block.split("\n")[0]:
+            return 1
+        return 3 if block.startswith("[") else 2
+
+    return "\n\n".join(sorted((b for b in briefing.split("\n\n") if b.strip()), key=rank))
+
+
 def _compute_briefing(session, project_path: str, task: str, token_budget: int) -> str:
     from memee.engine.router import smart_briefing
     from memee.team import sync_soon
@@ -1716,13 +1747,17 @@ def _compute_briefing(session, project_path: str, task: str, token_budget: int) 
     sync_soon()
     try:
         abs_path = _briefing_path(session, project_path)
+        if task.strip() and token_budget and token_budget > 0:
+            token_budget = max(token_budget, MIN_TASK_BUDGET)
         briefing = smart_briefing(
             session,
             abs_path,
             task=task,
             token_budget=token_budget if token_budget and token_budget > 0 else None,
         )
-        # F2: prepend the user's pinned profile facts ("About you"). Pinning is
+        if task.strip():
+            briefing = _notes_first(briefing or "")
+        # F2: add the user's pinned profile facts ("About you"). Pinning is
         # the explicit opt-in that surfaces a personal fact into every briefing
         # — the per-fact equivalent of the personal-realm sharing switch.
         from memee.engine.profile import pinned_block, project_block
@@ -1746,7 +1781,9 @@ def _compute_briefing(session, project_path: str, task: str, token_budget: int) 
             )
         except Exception:
             pass
-        return f"{about}\n\n{briefing}" if about else briefing
+        if not about:
+            return briefing
+        return f"{briefing}\n\n{about}" if task.strip() else f"{about}\n\n{briefing}"
     finally:
         try:
             session.close()
@@ -1773,8 +1810,9 @@ async def get_briefing(
     plus a short excerpt of the memory body; ``memory_get`` takes that
     handle and returns the full text.
 
-    Token-budgeted: ``token_budget=0`` (the default) uses the configured
-    budget — 1200 tokens unless ``MEMEE_BRIEF_TOKEN_BUDGET`` says otherwise.
+    One call per task, its output read whole: the notes for the task come
+    first. ``token_budget=0`` (the default) uses the configured budget, 1200
+    tokens unless ``MEMEE_BRIEF_TOKEN_BUDGET`` says otherwise.
     """
     import asyncio
 
@@ -1787,12 +1825,13 @@ async def get_briefing(
 
 
 @_team_tool()
-def team_share(memory_id: str, space: str = "") -> str:
+def team_share(memory_id: str, space: str = "", new_text: str = "") -> str:
     """Call only when the user asks to share a note with their team.
 
     Colleagues will see its full text. Personal and sensitive notes are
     refused. Without ``space`` everyone in the team sees it. Sharing a note
-    again sends its current version to the same readers.
+    again sends its current version to the same readers. ``new_text`` first
+    replaces the text of the user's own note: for a correction they asked for.
     """
     from memee import team
     from memee.engine.citations import resolve
@@ -1802,6 +1841,8 @@ def team_share(memory_id: str, space: str = "") -> str:
         memory = resolve(session, memory_id)
         if memory is None:
             return json.dumps({"error": f"There is no note {memory_id}."})
+        if new_text.strip():
+            team.edit(session, memory, content=new_text.strip())
         reply = team.share(session, memory, space or None)
         return json.dumps({"shared": memory.title, "space": reply["space"],
                            "already_there": bool(reply.get("existing"))}, ensure_ascii=False)

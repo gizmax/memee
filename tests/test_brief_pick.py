@@ -223,3 +223,55 @@ def test_two_different_hook_jobs_are_not_duplicates():
         '/x/.venv/bin/memee-hook-brief --project "$P" --fast', "A=1 /x/bin/memee brief --fast",
         "/x/bin/memee learn --catch-up", "memee learn --auto")]
     assert jobs == ["brief", "brief", "learn --catch-up", "learn --auto"]
+
+
+def _vectors(session, monkeypatch, near):
+    """Notes whose title is in ``near`` point the way the task does."""
+    for m in session.query(Memory):
+        m.embedding = [1.0, 0.0] if m.title in near else [0.0, 1.0]
+    session.commit()
+    monkeypatch.setattr("memee.engine.embeddings.embed_query", lambda *a, **k: [1.0, 0.0])
+
+
+def test_a_task_nothing_fits_gets_no_notes(session, shop, monkeypatch):
+    _vectors(session, monkeypatch, near=())
+    assert _shown(smart_briefing(session, "/work/Shop", task=TASK)) == []
+    monkeypatch.setenv("MEMEE_BRIEF_TASK_MIN", "0")
+    assert len(_shown(smart_briefing(session, "/work/Shop", task=TASK))) == 8
+
+
+def test_only_near_notes_are_shown_and_one_without_a_vector_needs_a_title_word(
+        session, shop, monkeypatch):
+    _vectors(session, monkeypatch, near=("Refunds need a human",))
+    for title in ("The payment goes through twice", "Ship on Mondays"):
+        m = Memory(type="decision", title=title, content="payment webhook deploy, decided later")
+        session.add(m)
+        session.flush()
+        session.add(ProjectMemory(project_id=shop["home"].id, memory_id=m.id))
+        m.embedding = None
+    session.commit()
+    text = "\n".join(_shown(smart_briefing(session, "/work/Shop", task=TASK)))
+    assert "Refunds need a human" in text and "goes through twice" in text
+    assert text.count("[mem:") == 2
+
+
+def test_my_own_lesson_without_a_project_takes_part(session, shop, monkeypatch):
+    for title, label in (("Read the pod logs after a payment deploy", None),
+                         ("Payment webhook of one client only", "project")):
+        session.add(Memory(type="lesson", title=title, content="payment webhook deploy detail",
+                           context={"applies_to": label} if label else {}))
+    session.flush()
+    _vectors(session, monkeypatch, near=("Read the pod logs after a payment deploy",
+                                         "Payment webhook of one client only"))
+    text = "\n".join(_shown(smart_briefing(session, "/work/Shop", task=TASK)))
+    assert "Read the pod logs" in text and "one client only" not in text
+
+
+def test_a_failing_lesson_about_something_else_stays_out(session, shop, monkeypatch):
+    session.add(Memory(type="lesson", title="Restart the payment printer", content="It jams.",
+                       invalidation_count=4, tags=["printer"]))
+    session.flush()
+    _vectors(session, monkeypatch, near=())
+    assert "printer" not in smart_briefing(session, "/work/Shop", task=TASK)
+    _vectors(session, monkeypatch, near=("Restart the payment printer",))
+    assert "it failed 4×" in smart_briefing(session, "/work/Shop", task=TASK)

@@ -14,18 +14,23 @@ Resolution order for the agent label:
    ``claude-ai``, ``osaurus`` …) when a request context is active,
 4. the surface default (``cli``, ``mcp``, ``pack:<name>``).
 
-Session ids come from ``MEMEE_SESSION`` or ``CLAUDE_SESSION_ID``; the
-MCP transport contributes its own session id when neither is set, which
-is what lets a write-back be traced to the conversation that produced it.
+Session ids: what the client says about its conversation in the request
+(Codex sends ``threadId``), then the environment (Claude Code starts its
+servers with ``CLAUDE_CODE_SESSION_ID``), then the connection. Both are the
+ids the transcripts carry, so a write can be traced to its conversation.
 """
 
 from __future__ import annotations
 
 import contextvars
 import os
+import uuid
 
 AGENT_ENV = "MEMEE_AGENT"
-SESSION_ENVS = ("MEMEE_SESSION", "CLAUDE_SESSION_ID")
+SESSION_ENVS = ("MEMEE_SESSION", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
+
+#: One stdio server process is one connection; the id only has to be unique.
+_PROCESS_SESSION = f"stdio-{uuid.uuid4()}"
 
 # Column widths in storage/models.py — truncate rather than let SQLite
 # accept an oversized value that Postgres (memee-team) would reject.
@@ -150,6 +155,42 @@ def bridge_header(server, name: str) -> str:
         return ""
 
 
+def _meta_conversation(server) -> str:
+    """The conversation id a client puts in the request's ``_meta`` (Codex)."""
+    try:
+        meta = server.get_context().request_context.meta
+        data = meta.model_dump() if meta is not None else {}
+        turn = data.get("x-codex-turn-metadata")
+        turn = turn if isinstance(turn, dict) else {}
+        for value in (data.get("threadId"), turn.get("thread_id"), turn.get("session_id")):
+            if isinstance(value, str) and len(value.strip()) >= 8:
+                return _clean(value, _SESSION_MAX)
+    except Exception:
+        pass
+    return ""
+
+
+def mcp_session(server) -> str:
+    """The conversation behind the in-flight MCP request.
+
+    The client's own id, then the environment of the process the client
+    started (through the relay too), then the connection.
+    """
+    return (
+        _meta_conversation(server)
+        or _clean(bridge_header(server, "x-memee-session"), _SESSION_MAX)
+        or current_session()
+        or _mcp_http_session(server)
+        or _PROCESS_SESSION
+    )
+
+
+def forget_inherited_session() -> None:
+    """A shared server must not stamp its starter's conversation on everybody."""
+    for env in SESSION_ENVS[1:]:
+        os.environ.pop(env, None)
+
+
 def mcp_client_info(server) -> tuple[str, str]:
     """``(client_name, session_id)`` for the in-flight MCP request.
 
@@ -173,13 +214,10 @@ def mcp_client_info(server) -> tuple[str, str]:
                 _clean(bridge_header(server, "x-memee-parent"), _AGENT_MAX)
                 or client_from_parent_process()
             )
-        # Transport-level session id (streamable-HTTP) or the request id
-        # (stdio, where one process is one session anyway).
-        request_ctx = getattr(ctx, "request_context", None)
-        session_id = _clean(
-            getattr(request_ctx, "request_id", "") if request_ctx else "",
-            _SESSION_MAX,
-        )
+        # Never the request id: it counts 1, 2, 3 in every connection, so
+        # unrelated conversations shared "session 4".
+        if getattr(ctx, "request_context", None) is not None:
+            session_id = mcp_session(server)
     except Exception:
         return "", ""
     return name, session_id
@@ -219,8 +257,7 @@ def stamp_from_mcp(memory, server, *, default_agent: str = "mcp") -> None:
         bridge_header(server, "x-memee-agent") or current_agent("")
         or client_name or default_agent
     )
-    session = bridge_header(server, "x-memee-session") or current_session()
-    stamp(memory, agent=agent, session=session or client_session)
+    stamp(memory, agent=agent, session=client_session or current_session())
 
 
 # ── Read-side actor (search / briefing telemetry) ─────────────────────
@@ -335,7 +372,7 @@ def resolve_actor(default: str = "cli") -> tuple[str, str]:
         ambient = None
     amb_agent, amb_session = ambient if ambient else ("", "")
 
-    mcp_agent = mcp_session = ""
+    mcp_agent = mcp_conversation = ""
     if not (env_agent or amb_agent):
         server = _mcp_server_if_loaded()
         if server is not None:
@@ -344,13 +381,11 @@ def resolve_actor(default: str = "cli") -> tuple[str, str]:
                     bridge_header(server, "x-memee-agent")
                     or mcp_client_info(server)[0]
                 )
-                mcp_session = (
-                    bridge_header(server, "x-memee-session")
-                    or _mcp_http_session(server)
-                )
+                if mcp_agent:
+                    mcp_conversation = mcp_session(server)
             except Exception:
-                mcp_agent = mcp_session = ""
+                mcp_agent = mcp_conversation = ""
 
     agent = env_agent or amb_agent or mcp_agent or default
-    session = env_session or amb_session or mcp_session
+    session = mcp_conversation or env_session or amb_session
     return agent, session

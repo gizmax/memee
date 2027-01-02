@@ -42,7 +42,8 @@ def team():
 @click.argument("url")
 @click.argument("code")
 @click.option("--insecure", is_flag=True, help="Allow http:// to another computer.")
-def join(url, code, insecure):
+@click.option("--no-apps", is_flag=True, help="Do not offer to connect AI apps.")
+def join(url, code, insecure, no_apps):
     """Join a team with the address and code from its admin."""
     from memee import team as t
 
@@ -52,6 +53,56 @@ def join(url, code, insecure):
         got = t.sync(s)
         click.echo(f"{got.get('new', 0)} team notes are on this computer now.\n"
                    "None of yours were shared. Share one with: memee team share ID")
+    if not no_apps:
+        _connect_apps()
+
+
+def _connect_apps() -> None:
+    """Team notes help only when an AI app reads them: offer the missing link."""
+    import sys
+
+    from memee.doctor import configure_tool, detect_ai_tools, install_hooks_for
+
+    found = [x for x in detect_ai_tools() if x["detected"]]
+    todo = [x for x in found if (not x["configured"] and x.get("can_auto_fix"))
+            or (x.get("supports_hooks") and not x.get("hooks_configured"))]
+    if not found:
+        click.echo("\nNo AI app was found on this computer. After you install one, run: "
+                   "memee setup")
+        return
+    if not todo:
+        click.echo("\nYour AI apps are connected to Memee already.")
+        return
+    names = ", ".join(x["name"] for x in todo)
+    if not sys.stdin.isatty():
+        click.echo(f"\nTo let {names} use these notes, run: memee setup")
+        return
+    if not click.confirm(f"\nLet {names} use these notes?", default=True):
+        click.echo("You can do it later with: memee setup")
+        return
+    for x in todo:
+        try:
+            if not x["configured"] and x.get("can_auto_fix"):
+                configure_tool(x["id"])
+            if x.get("supports_hooks") and not x.get("hooks_configured"):
+                install_hooks_for(x["id"])
+            click.echo(f"{x['name']} is connected.")
+        except Exception as exc:
+            click.echo(f"{x['name']} was not connected: {exc}")
+    click.echo("Restart the apps that are open.")
+
+
+@team.command()
+@click.argument("url")
+@click.option("--insecure", is_flag=True, help="Allow http:// to another computer.")
+def move(url, insecure):
+    """Your team's server has a new address."""
+    from memee import team as t
+
+    with _session() as s:
+        state = t.move(s, url, insecure)
+        t.sync(s)
+        click.echo(f"{state['org']} is at {state['url']} now.")
 
 
 def _show(body: dict) -> None:
@@ -76,23 +127,92 @@ def _share_all(s, notes, space) -> None:
             else "updated" if r.get("updated") else "shared"))
 
 
+def _spaces(s, space) -> dict:
+    """The team's state, asked for again when it does not know the space yet."""
+    from memee import team as t
+
+    state = t._state()
+    if space and space not in {x["name"] for x in state["spaces"]}:
+        t.sync(s)
+        state = t._state()
+    return state
+
+
 @team.command()
 @click.argument("ids", nargs=-1, required=True)
 @click.option("--space", default=None, help="Who sees it. Default: everyone in the team.")
+@click.option("--work", is_flag=True,
+              help="It is about work, although Memee filed it as personal.")
 @click.option("--yes", "-y", is_flag=True, help="Do not ask.")
-def share(ids, space, yes):
+def share(ids, space, work, yes):
     """Share notes, or send a new version of ones you shared before."""
     from memee import team as t
 
     with _session() as s:
-        state = t._state()
+        state = _spaces(s, space)
         notes = [_find(s, i) for i in ids]
+        for m in notes if work else []:
+            if m.realm == "personal":  # written down only with the share itself
+                m.realm = "project" if m.projects else "professional"
         where = {t.target(state, m, space) for m in notes}
         for m in notes:
             _show(t.payload(s, m))
         if not yes:
             click.confirm(f"Share this with {' and '.join(sorted(where))}?", abort=True)
         _share_all(s, notes, space)
+
+
+@team.command()
+@click.argument("note")
+@click.option("--title", default="", help="The new title.")
+@click.option("--text", default="", help="The new text. Without both, an editor opens.")
+@click.option("--yes", "-y", is_flag=True, help="Do not ask.")
+def edit(note, title, text, yes):
+    """Correct a note you shared. Colleagues get the new text."""
+    from memee import team as t
+
+    with _session() as s:
+        m = _find(s, note)
+        if not (t.link(m) or {}).get("own"):
+            if t.is_copy(m):
+                t.edit(s, m)  # says who can
+            raise click.ClickException(f"You have not shared {note}.")
+        if not (title or text):
+            new = click.edit(f"{m.title}\n\n{m.content}\n")
+            if new is None:
+                click.echo("Nothing was changed.")
+                return
+            title, _, text = (x.strip() for x in new.strip().partition("\n"))
+            if not title or not text:
+                raise click.ClickException("The first line is the title and a text must follow.")
+        old = (m.title, m.content)
+        m.title, m.content = title or m.title, text or m.content
+        _show(t.payload(s, m))
+        where = t.target(t._state(), m, None)
+        if not yes and not click.confirm(f"Send this to {where}?"):
+            s.rollback()
+            click.echo("Nothing was changed.")
+            return
+        new, (m.title, m.content) = (m.title, m.content), old
+        t.edit(s, m, *new)
+        _share_all(s, [m], None)
+
+
+@team.command()
+@click.argument("project")
+@click.option("--undo", is_flag=True, help="They are the same project after all.")
+def separate(project, undo):
+    """Say that your PROJECT is not the team's project of the same name."""
+    from memee import team as t
+    from memee.storage.projects import find_project
+
+    with _session() as s:
+        p = find_project(s, project)
+        if p is None:
+            raise click.ClickException(f"There is no project {project}.")
+        t.separate(s, p, not undo)
+        click.echo(f"{p.name} gets the team's notes again." if undo else
+                   f"The team's notes about {p.name} are not filed under yours any more.")
 
 
 @team.command()
@@ -111,6 +231,7 @@ def sync(quiet):
 def status():
     """Your team, spaces, and what is shared."""
     from memee import team as t
+    from memee.engine.supersede import out_of_circulation
     from memee.storage.models import Project
 
     with _session() as s:
@@ -137,14 +258,26 @@ def status():
             if t.link(m).get("pending"):
                 click.echo(f"Not on the server, share it again: {m.id[:8]} {m.title}")
                 continue
+            if t.link(m).get("retired"):
+                click.echo(f"{t.label(m)}: {m.id[:8]} {m.title}")
+                continue
+            if out_of_circulation(m) or m.deprecated_at is not None:
+                click.echo(f"Holds no more for you, colleagues still see it: {m.id[:8]} {m.title}\n"
+                           "  Share the note that replaced it, or: "
+                           f"memee team retire {m.id[:8]}")
+                continue
             try:
-                changed = t._sha(t.payload(s, m)) != t.link(m).get("sent")
+                changed = t.changed(s, m)
             except t.TeamError:
                 continue
             if changed:
                 click.echo(f"Changed since you shared it: {m.id[:8]} {m.title}")
         if state.get("last_error"):
             click.echo(f"The last sync failed: {state['last_error']}")
+        for m in copies:
+            if against := t.opposite(m):
+                click.echo(f"{t.link(m).get('author')} says: {m.title} [mem:{m.id[:8]}]\n"
+                           f"  {against}")
 
 
 @team.command()
@@ -162,13 +295,17 @@ def auto(project, space, existing, off):
         p = find_project(s, project)
         if p is None:
             raise click.ClickException(f"There is no project {project}.")
-        t.set_auto(s, p, None if off else space)
         if off:
+            t.set_auto(s, p, None)
             click.echo(f"{p.name} is not shared by itself any more. What was shared stays.")
             return
-        click.echo(f"From now on, decisions, warnings and lessons recorded in {p.name} go to "
-                   f"{space}.")
+        if space not in {x["name"] for x in _spaces(s, space)["spaces"]}:
+            raise click.ClickException(f"You are in no space called {space}.")
+        future = (f"From now on, decisions, warnings and lessons recorded in {p.name} go to "
+                  f"{space}.")
         if not existing:
+            t.set_auto(s, p, space)
+            click.echo(future)
             return
         good = []
         for m in t.project_notes(s, p.id):
@@ -179,24 +316,28 @@ def auto(project, space, existing, off):
                 good.append(m)
             except t.TeamError as exc:
                 click.echo(f"{m.title}\n  stays here: {exc}\n")
-        if good and click.confirm(f"Share these {len(good)} notes with {space} now?"):
-            _share_all(s, good, space)
+        # One answer for both: after "no" nothing is shared, now or later.
+        if not click.confirm(f"Share these {len(good)} notes with {space} now, and new ones from "
+                             f"{p.name} by themselves?"):
+            click.echo("Nothing is shared.")
+            return
+        t.set_auto(s, p, space)
+        _share_all(s, good, space)
+        click.echo(future)
 
 
 @team.command()
 @click.argument("note")
 @click.option("--reason", default="", help="Colleagues will see it.")
 @click.option("--replaced-by", default="", help="The shared note that holds now.")
-def retire(note, reason, replaced_by):
-    """Tell the team that a shared note no longer holds."""
+@click.option("--keep-mine", is_flag=True, help="Go on using it yourself.")
+def retire(note, reason, replaced_by, keep_mine):
+    """Say that a shared note no longer holds, for the team and for you."""
     from memee import team as t
 
     with _session() as s:
-        new = t.link(_find(s, replaced_by)) if replaced_by else None
-        if replaced_by and not new:
-            raise click.ClickException("The newer note is not shared yet. Share it first.")
-        t.note_action(s, _find(s, note), "retire", reason=reason,
-                      replaced_by=new["id"] if new else None)
+        t.retire(s, _find(s, note), reason, _find(s, replaced_by) if replaced_by else None,
+                 keep_mine)
         t.sync(s)
         click.echo("Retired.")
 
@@ -229,13 +370,22 @@ def erase(note):
 
 
 @team.command()
+@click.option("--offline", is_flag=True,
+              help="The server is gone. Without it an admin should also remove you there.")
 @click.confirmation_option(prompt="Leave the team and remove its notes from this computer?")
-def leave():
+def leave(offline):
     """Leave the team. What you shared stays with it."""
     from memee import team as t
 
     with _session() as s:
-        click.echo(f"You left. {t.leave(s)} team notes were removed; your own stay.")
+        try:
+            gone = t.leave(s, offline)
+        except t.TeamError as exc:
+            if exc.code == "offline":
+                raise click.ClickException(
+                    f"{exc} If it is gone for good: memee team leave --offline") from exc
+            raise
+        click.echo(f"You left. {gone} team notes were removed; your own stay.")
 
 
 @team.command()
@@ -270,11 +420,16 @@ def members():
 
 @team.command()
 @click.argument("name")
-@click.option("--role", type=click.Choice(["admin", "member", "reader"]), default="member",
-              show_default=True)
+@click.option("--role", type=click.Choice(["admin", "member", "reader"]), default=None,
+              help="Default: member, or for --again what they were.")
 @click.option("--space", "spaces", multiple=True, help="Besides everyone. Can repeat.")
+@click.option("--again", is_flag=True,
+              help="Someone who is or was in the team: a new computer, or a return. They keep "
+                   "their notes; the computer they used before is signed out.")
+@click.option("--new", is_flag=True, help="Somebody else of a name the team knows.")
+@click.option("--address", default="", help="Where their computer reaches the server.")
 @click.option("--revoke", is_flag=True, help="Cancel an invitation nobody used yet.")
-def invite(name, role, spaces, revoke):
+def invite(name, role, spaces, again, new, address, revoke):
     """Invite a colleague (admins). Send them the printed command privately."""
     from memee import team as t
 
@@ -284,10 +439,19 @@ def invite(name, role, spaces, revoke):
             t.call(state, "DELETE", f"/v1/invites/{t._quote(name)}")
             click.echo(f"The invitation for {name} does not work any more.")
             return
+        address = t.check_url(address, True) if address else ""
         r = t.call(state, "POST", "/v1/invites",
-                   {"name": name, "role": role, "spaces": list(spaces)})
-        click.echo(f"For {name}, works once, for 7 days:\n\n"
-                   f"  pipx install memee\n  memee team join {state['url']} {r['code']}")
+                   {"name": name, "role": role, "spaces": list(spaces),
+                    "who": "again" if again else "new" if new else ""})
+        url = address or r.get("address") or state["url"]
+        plain = " --insecure" if url.startswith("http://") and not t.is_local(url) else ""
+        click.echo(f"For {name}, works once, for 7 days. Send it privately:\n\n"
+                   f"  pipx install memee && memee team join {url} {r['code']}{plain}\n\n"
+                   "It also offers to connect their AI apps.")
+        if t.is_local(url):
+            click.echo(f"\n{url} works only on this computer. For another one put the server's "
+                       "real address into the command, and set it for next time on the server: "
+                       "memee-team address https://team.example.com", err=True)
 
 
 @team.command()

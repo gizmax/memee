@@ -413,6 +413,7 @@ def run_memory_dedup_judge(
     from memee.engine.quality_gate import LARGE_CLUSTER_MERGE_LIMIT, merge_duplicate
     from memee.storage.models import MaturityLevel, MemoryConnection
 
+    failed_in_a_row = 0
     for p, needs_llm in combined:
         a, b, cosine = p["a"], p["b"], p["cosine"]
         if needs_llm:
@@ -421,7 +422,14 @@ def run_memory_dedup_judge(
                 base_url=base_url, api_key=api_key, model=model, timeout=timeout,
             )
             if verdict_bool is None:
-                continue  # endpoint failed mid-run — skip, try again next time
+                # Skip, try again next time; a dead endpoint costs a timeout
+                # per question, so a few in a row end the run.
+                failed_in_a_row += 1
+                if failed_in_a_row >= 3:
+                    stats["endpoint_unreachable"] = True
+                    break
+                continue
+            failed_in_a_row = 0
             stats["judged"] += 1
             verdict = "same" if verdict_bool else "different"
             cache_verdict(session, "memory", a.id, b.id, verdict, cosine, commit=commit)

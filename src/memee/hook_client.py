@@ -332,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
         routed = prompt_for_routing(prompt)
         if hook_prompt_is_silent(routed):
             return 0
+    elif payload.get("hook_event_name") == "UserPromptSubmit":
+        return 0  # nothing was asked; this is not the start of a session
 
     body = {
         "v": PROTOCOL_VERSION,

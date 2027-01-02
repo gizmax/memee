@@ -202,7 +202,7 @@ def test_the_monthly_report_is_written_once(session, notes, tmp_path, monkeypatc
     from memee.bar import briefs
 
     monkeypatch.setattr(briefs, "briefs_dir", lambda: tmp_path / "briefs")
-    log_event(session, "validate_cited", notes[0], actor_session="s1").created_at = datetime(2026, 12, 9)
+    log_event(session, "validate_cited", notes[0], actor_session="s1").ts = datetime(2026, 12, 9)
     session.commit()
     path = proof.monthly(session, now=datetime(2027, 1, 3, tzinfo=timezone.utc))
     assert path.name == "proof-202612.md" and "2026-12-01 – 2027-01-01" in path.read_text()

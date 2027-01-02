@@ -459,7 +459,7 @@ class TestDreamLlmDedupPass:
         assert any("Loser" in d and "Winner" in d for d in stats["digest"])
 
     def test_never_crashes_dream_on_unexpected_failure(self, session, monkeypatch):
-        from memee.engine.dream import _llm_dedup_pass
+        from memee.engine.dream import run_dream_cycle
 
         monkeypatch.setenv("MEMEE_DREAM_LLM", "1")
 
@@ -467,8 +467,7 @@ class TestDreamLlmDedupPass:
             raise RuntimeError("boom")
 
         monkeypatch.setattr("memee.engine.dedup_judge.run_memory_dedup_judge", boom)
-        stats = _llm_dedup_pass(session)
-        assert stats == {"merged": 0, "judged": 0, "digest": []}
+        assert run_dream_cycle(session)["errors"] == ["duplicates: RuntimeError: boom"]
 
 
 # ── CLI smoke tests ──────────────────────────────────────────────────────────

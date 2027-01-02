@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -151,16 +152,17 @@ def _has_embeddings() -> bool:
 # Without this we pay a SELECT on every search and, worse, pay the 2–3s
 # model cold-start on any search issued against a DB that never embedded
 # anything. The cache is invalidated when ``embed_all_memories`` runs.
-_DB_HAS_EMBEDDINGS: dict[int, bool] = {}
+_DB_HAS_EMBEDDINGS: WeakKeyDictionary = WeakKeyDictionary()
 
 # R10 perf #1: cache the embedded corpus as a single float32 numpy matrix
-# keyed by (bind id, revision). The revision is the max(updated_at) of all
+# keyed by (bind, revision); weakly, because a freed bind's id is given to the
+# next one, which then read another database's vectors. The revision is the max(updated_at) of all
 # embedded rows — cheap to compute, monotonically increases when memories
 # are re-embedded, edited, or deleted. When the revision changes we rebuild;
 # otherwise we keep the matrix and skip JSON parsing entirely. At 10k embedded
 # memories the speed agent measured 134 ms → 0.16 ms (~600× speedup) because
 # JSON parse, not cosine math, is the bottleneck on the hot path.
-_EMBED_MATRIX_CACHE: dict[int, dict] = {}
+_EMBED_MATRIX_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def _db_has_any_embeddings(session: Session) -> bool:
@@ -171,7 +173,7 @@ def _db_has_any_embeddings(session: Session) -> bool:
         bind = session.get_bind()
     except Exception:
         return False
-    key = id(bind)
+    key = bind
     cached = _DB_HAS_EMBEDDINGS.get(key)
     if cached is not None:
         return cached
@@ -212,7 +214,7 @@ def _embedded_corpus_matrix(session: Session):
         return None
 
     bind = session.get_bind()
-    key = id(bind)
+    key = bind
     rev_row = session.execute(
         text(
             "SELECT MAX(updated_at), COUNT(*), COUNT(summary) FROM memories "
@@ -756,9 +758,12 @@ def search_anti_patterns(
     limit: int = 10,
 ) -> list[dict]:
     """Search specifically for anti-patterns matching a context."""
-    return search_memories(
-        session, context, tags=tags, memory_type="anti_pattern", limit=limit
+    found = search_memories(
+        session, context, tags=tags, memory_type="anti_pattern", limit=limit * 2
     )
+    # A retired warning must not stop anyone.
+    return [r for r in found if r["memory"].deprecated_at is None
+            and r["memory"].maturity != "deprecated"][:limit]
 
 
 def embed_all_memories(session: Session, batch_size: int = 100) -> int:
